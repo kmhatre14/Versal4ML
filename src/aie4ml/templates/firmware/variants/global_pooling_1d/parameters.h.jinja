@@ -1,0 +1,6 @@
+{% set P = L.op_impl.parameters %}
+struct {{L.struct_name}} {
+  static constexpr const char* POOL_OP = "{{P.pool_operation}}";
+  // GlobalPooling1D parameters — stub for MHA pipeline support.
+  // Input/output shapes are managed by the graph planner.
+};

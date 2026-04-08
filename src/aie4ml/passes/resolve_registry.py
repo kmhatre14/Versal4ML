@@ -1192,6 +1192,20 @@ LAYER_RESOLVE_REGISTRY: Dict[str, LayerPolicy] = {
             resolve_flags,
         ),
     ),
+    'GlobalPooling1D': LayerPolicy(
+        namespaces=('numeric',),
+        requires_numeric=False,
+        resolvers=(
+            resolve_numeric,
+        ),
+    ),
+    'Softmax': LayerPolicy(
+        namespaces=('numeric',),
+        requires_numeric=False,
+        resolvers=(
+            resolve_numeric,
+        ),
+    ),
 }
 
 

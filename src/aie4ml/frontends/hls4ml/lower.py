@@ -152,6 +152,10 @@ class LowerToAieIr(ModelOptimizerPass):
             act = (layer.get_attr('activation', '') or '').lower()
             if act:
                 meta['activation'] = act
+
+        if layer.class_name == 'GlobalPooling1D':
+            meta['input_roles'] = ['lhs']
+            meta['pool_operation'] = (layer.get_attr('pool_operation', 'average') or 'average').lower()
         if layer.class_name == 'Transpose':
             meta['input_roles'] = ['lhs']
             perm = layer.get_attr('perm')
@@ -159,6 +163,26 @@ class LowerToAieIr(ModelOptimizerPass):
                 raise ValueError(f'{layer.name}: missing Transpose perm attribute.')
             meta['perm'] = [int(x) for x in perm]
             meta['data_format'] = layer.get_attr('data_format')
+
+        if layer.class_name == 'MultiHeadAttention':
+            meta['layer_class'] = 'MultiHeadAttention'
+            meta['num_heads'] = int(layer.get_attr('num_heads'))
+            meta['d_model'] = int(layer.get_attr('d_model'))
+            meta['d_head'] = int(layer.get_attr('d_head'))
+            meta['seq_len'] = int(layer.get_attr('seq_len'))
+            for prefix in ('q', 'k', 'v', 'out'):
+                w = layer.get_attr(f'{prefix}_weight_data')
+                b = layer.get_attr(f'{prefix}_bias_data')
+                if w is not None:
+                    meta[f'{prefix}_weight_data'] = np.asarray(w)
+                if b is not None:
+                    meta[f'{prefix}_bias_data'] = np.asarray(b)
+            meta['input_roles'] = ['lhs']
+            meta['source_layer'] = layer.name
+            attach_quant_role_bindings(meta)
+            if meta:
+                node.metadata.update(meta)
+            return
 
         meta['layer_class'] = layer.class_name
         if is_pointwise_dense(layer):

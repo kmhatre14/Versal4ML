@@ -2,6 +2,7 @@
 
 from .base import AIEPass, run_aie_passes
 from .compact_buffer_rank import CompactBufferRank
+from .decompose_mha import DecomposeMHA
 from .fanout_legalize import LegalizeFanoutEntries
 from .fold_apply_alpha import FoldApplyAlpha
 from .fold_transpose import FoldTransposeViews
@@ -17,6 +18,7 @@ from .transport_classify import ClassifyTransportEntries
 __all__ = [
     'AIEPass',
     'run_aie_passes',
+    'DecomposeMHA',
     'FuseActivationCasts',
     'FoldApplyAlpha',
     'ForceFloatMode',

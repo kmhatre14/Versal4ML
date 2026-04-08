@@ -4,6 +4,7 @@ from .passes import (
     ClassifyTransportEntries,
     CollectMemoryEntries,
     CompactBufferRank,
+    DecomposeMHA,
     FoldApplyAlpha,
     FoldTransposeViews,
     ForceFloatMode,
@@ -17,6 +18,7 @@ from .passes import (
 )
 
 HLS4ML_FLOW_SPEC = (
+    ('decompose_mha', DecomposeMHA),
     ('force_float', ForceFloatMode),
     ('fold_apply_alpha', FoldApplyAlpha),
     ('fuse', FuseActivationCasts),

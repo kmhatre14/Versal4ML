@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .families.matmul import DenseOpImplVariant, MatmulOpImplVariant
+from .families.pooling import GlobalPooling1DOpImplVariant
 
 
 def register_builtin_op_impls(registry) -> None:
@@ -39,6 +40,17 @@ def register_builtin_op_impls(registry) -> None:
                 {'lhs': 16, 'rhs': 16, 'output': 16, 'acc': 32, 'lhs_c_type': 'bfloat16', 'rhs_c_type': 'bfloat16'},
                 {'lhs': 32, 'rhs': 32, 'output': 32, 'acc': 32, 'lhs_c_type': 'float', 'rhs_c_type': 'float'},
             ),
+            supported_input_modes=('direct', 'memtile', 'plio', 'auto'),
+            supported_output_modes=('direct', 'memtile', 'plio', 'auto'),
+        )
+    )
+
+    registry.register(
+        GlobalPooling1DOpImplVariant(
+            variant_id='global_pooling_1d.v1',
+            op_type='globalpooling1d',
+            supported_generations=('AIE-ML', 'AIE-MLV2'),
+            supported_precisions=(),  # accept any precision
             supported_input_modes=('direct', 'memtile', 'plio', 'auto'),
             supported_output_modes=('direct', 'memtile', 'plio', 'auto'),
         )
