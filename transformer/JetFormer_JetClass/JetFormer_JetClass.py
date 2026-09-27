@@ -16,7 +16,7 @@ What runs where
           supports a single model input, so the model consumes pre-embedded tokens
           (token 0 = CLS), the same convention as the other ViT scripts here.
 * AIE   : every Dense / Add / MatMul, the head Dense and the output softmax.
-* PL    : the attention softmax (PL_SOFTMAX), per the "Ops for PL" column.
+* AIE/PL: the attention softmax. SOFTMAX_ON_PL picks the side (default: AIE).
 * Host  : row 0 (CLS) of the output and log() of the probabilities.
 
 Inference-time rewrites (all exact for a trained checkpoint)
@@ -31,15 +31,18 @@ Inference-time rewrites (all exact for a trained checkpoint)
 Physical padding (the AIE kernels have minimum tile widths)
 -----------------------------------------------------------
 * SEQ_LEN  : SEQ_VALID padded up to a multiple of 32 (129 -> 160). Pad rows must be zero.
+             32 is also the AIE softmax's key-axis multiple, so the same length is legal
+             whether the softmax runs on the AIE or the PL.
 * HEAD_DIM : KEY_DIM padded up to 16 (smaller head dims have no matmul variant).
              The 1/sqrt(KEY_DIM) scale uses the LOGICAL key dim.
 * classes  : padded to 32 lanes for the output softmax; `cols_valid` masks the pad.
 When loading a trained checkpoint, zero-fill every padded weight row/column so the
 padded lanes contribute nothing. The random weights below do not enforce that.
 
-NOTE: the PL softmax (hls4ml nnet::softmax) does not honour `cols_valid`, so the pad
-keys (SEQ_LEN - SEQ_VALID of them) still take softmax mass while the softmax is on
-the PL. `cols_valid` is set anyway so moving the softmax back to the AIE is exact.
+Pad-key masking: `cols_valid = SEQ_VALID` makes the AIE softmax exclude the pad keys
+from the max and the sum and write 0 for them, so the padding is exact on the AIE.
+The PL softmax (hls4ml nnet::softmax) ignores `cols_valid`, so with SOFTMAX_ON_PL the
+pad keys still take softmax mass.
 """
 import numpy as np
 import tensorflow as tf
@@ -74,6 +77,9 @@ NUM_CLASSES = 10
 def align(n, a):
     return -(-n // a) * a
 
+# Where the attention softmax runs. The AIE softmax needs a key axis that is a multiple
+# of 32 (its vec_size); 160 already satisfies that, so padding does not change.
+SOFTMAX_ON_PL = False
 SEQ_LEN = align(SEQ_VALID, 32)   # 129 -> 160 (see the FFN cas_num note in the HLS config)
 HEAD_DIM = align(KEY_DIM, 16)
 OUT_LANES = align(NUM_CLASSES, 32)
@@ -205,7 +211,7 @@ def _pin(name, prec):
 
 
 # Attention softmaxes offloaded to the PL (one PL kernel per head after the split).
-PL_SOFTMAX = {'enc0_attn_softmax'}
+PL_SOFTMAX = {'enc0_attn_softmax'} if SOFTMAX_ON_PL else set()
 
 for i in range(1):
     for nm in ('q', 'k', 'v'):
@@ -254,5 +260,21 @@ aie_model = hls4ml.converters.convert_from_keras_model(
     pl_data_mover_mode='memory_stream',    # benchmark | memory_stream | external_stream
 )
 
-aie_model.compile()   # x86 simulation
+aie_model.compile()   # x86 simulation (ModelGraph.compile() rewrites the whole project)
+
+# ── Local stack-size fix (project-level; the compiler and backend are unchanged) ──
+# The AIE softmax at 160 key columns needs 1120 B of stack (its run() frame alone is
+# 1024 B), over aiecompiler's 1024 B default, so the hw compile stops with
+# "Stack Overflow" (aiecompiler 77-22645) on the softmax tiles. x86sim does not check
+# the stack, so raise it in the generated aie.cfg AFTER compile() (which regenerates
+# the project) and BEFORE build() (which does not). The Makefile rebuilds libadf.a
+# because aie.cfg is one of its dependencies.
+AIE_STACK_BYTES = 1536
+aie_cfg = f'proj_aie_{PROJECT_NAME}/aie.cfg'
+with open(aie_cfg) as f:
+    cfg_text = f.read()
+if 'stacksize=' not in cfg_text:
+    with open(aie_cfg, 'w') as f:
+        f.write(cfg_text.rstrip('\n') + f'\nstacksize={AIE_STACK_BYTES}\n')
+
 aie_model.build()     # AIE build

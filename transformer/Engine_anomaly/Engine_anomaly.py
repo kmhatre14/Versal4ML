@@ -198,8 +198,8 @@ for name in list(cfg['LayerName']):
     if name.endswith('_attn_softmax'):
         lc.update({'approximation': 'hccs', 'hccs': hccs(SEQ_LEN)})
         lc['cols_valid'] = SEQ_VALID
-        if name in PL_SOFTMAX:
-            lc['run_on'] = 'pl'
+        # if name in PL_SOFTMAX:
+        #     lc['run_on'] = 'pl'
     elif name.endswith(('_res1', '_res2')):
         _pin(name, INT8)
     elif name == 'out_softmax':

@@ -16,7 +16,7 @@ What runs where
           supports a single model input, so the model consumes pre-embedded tokens
           (token 0 = CLS), the same convention as the other ViT scripts here.
 * AIE   : every Dense / Add / MatMul, the head Dense and the output softmax.
-* PL    : the attention softmax (PL_SOFTMAX), per the "Ops for PL" column.
+* AIE/PL: the attention softmax. SOFTMAX_ON_PL picks the side (default: AIE).
 * Host  : row 0 (CLS) of the output and log() of the probabilities.
 
 Inference-time rewrites (all exact for a trained checkpoint)
@@ -30,17 +30,20 @@ Inference-time rewrites (all exact for a trained checkpoint)
 
 Physical padding (the AIE kernels have minimum tile widths)
 -----------------------------------------------------------
-* SEQ_LEN  : SEQ_VALID padded up to a multiple of 16 (the smallest length whose
-             attention·V split tiles). Pad rows must be zero.
+* SEQ_LEN  : SEQ_VALID padded to the attention softmax's legal key length. The AIE
+             softmax reduces in 32-lane vectors, so on the AIE it is a multiple of 32
+             (9 -> 32). On the PL a multiple of 16 is enough (9 -> 16). Pad rows must
+             be zero.
 * HEAD_DIM : KEY_DIM padded up to 16 (smaller head dims have no matmul variant).
              The 1/sqrt(KEY_DIM) scale uses the LOGICAL key dim.
 * classes  : padded to 32 lanes for the output softmax; `cols_valid` masks the pad.
 When loading a trained checkpoint, zero-fill every padded weight row/column so the
 padded lanes contribute nothing. The random weights below do not enforce that.
 
-NOTE: the PL softmax (hls4ml nnet::softmax) does not honour `cols_valid`, so the pad
-keys (SEQ_LEN - SEQ_VALID of them) still take softmax mass while the softmax is on
-the PL. `cols_valid` is set anyway so moving the softmax back to the AIE is exact.
+Pad-key masking: `cols_valid = SEQ_VALID` makes the AIE softmax exclude the pad keys
+from the max and the sum and write 0 for them, so the padding is exact on the AIE.
+The PL softmax (hls4ml nnet::softmax) ignores `cols_valid`, so with SOFTMAX_ON_PL the
+pad keys still take softmax mass.
 """
 import numpy as np
 import tensorflow as tf
@@ -76,7 +79,10 @@ NUM_CLASSES = 5
 def align(n, a):
     return -(-n // a) * a
 
-SEQ_LEN = align(SEQ_VALID, 16)
+# Where the attention softmax runs. The AIE softmax needs a key axis that is a multiple
+# of 32 (its vec_size); the PL softmax only needs whole 16-lane stream beats.
+SOFTMAX_ON_PL = False
+SEQ_LEN = align(SEQ_VALID, 16 if SOFTMAX_ON_PL else 32)
 HEAD_DIM = align(KEY_DIM, 16)
 OUT_LANES = align(NUM_CLASSES, 32)
 BATCH = 1
@@ -208,7 +214,7 @@ def _pin(name, prec):
 
 
 # Attention softmaxes offloaded to the PL (one PL kernel per head after the split).
-PL_SOFTMAX = {f'enc{i}_attn_softmax' for i in range(NUM_ENCODERS)}
+PL_SOFTMAX = {f'enc{i}_attn_softmax' for i in range(NUM_ENCODERS)} if SOFTMAX_ON_PL else set()
 
 for i in range(NUM_ENCODERS):
     for nm in ('q', 'k', 'v'):
@@ -245,6 +251,9 @@ aie_model = hls4ml.converters.convert_from_keras_model(
     part=PLATFORM,
     column_start=COLUMN_START,
     shared_buffer_num_buffers=SHARED_BUFFER_NUM_BUFFERS,
+    # With the default keepout every attention head kernel reserves a vertical block and
+    # the multi-encoder graph does not pack into the array; dropping it lets the heads pack.
+    attention_vertical_keepout=False,
     trace_ir=True,
     target='hardware',                     # hardware | aie
     pl_memory='uram',                      # uram | bram
