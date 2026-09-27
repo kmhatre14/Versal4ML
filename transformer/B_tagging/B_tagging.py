@@ -1,4 +1,4 @@
-"""B-tagging transformer (Jiang 2023 and 2025), single encoder block, for the AIE4ML flow.
+"""B-tagging transformer (Jiang 2023 and 2025), NUM_ENCODERS encoder blocks, for the AIE4ML flow.
 
 Paper architecture (the paper stacks PAPER_DEPTH blocks):
 
@@ -28,8 +28,11 @@ Inference-time rewrites (exact for a trained checkpoint)
 Physical padding (the AIE kernels have minimum tile widths)
 -----------------------------------------------------------
 * SEQ_LEN : 15 padded to 16. The pad row must be zero.
-* D_PAD   : the 6-feature model width padded to 8 lanes (6-lane Dense inputs do not
-            tile). The host zero-fills lanes 6 and 7.
+* D_PAD   : the 6-feature model width padded to 16 lanes. 8 would do for the Dense ops,
+            but the residual Add computes in 16-lane vectors, and with the head on the
+            host its output is a graph output: an 8-wide boundary on a 16-wide tile
+            needs write-side DMA padding (aiecompiler 77-6406/77-5589). The host
+            zero-fills lanes 6..15.
 * classes : padded to 64 lanes (a single output row must fill a 64 B stream word).
 When loading a trained checkpoint, zero-fill every padded weight row/column.
 
@@ -54,10 +57,11 @@ np.random.seed(42)
 tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
-PROJECT_NAME = 'B_tagging_1enc'
+PROJECT_NAME = 'B_tagging'
 
 # ── Paper hyper-parameters ──
-PAPER_DEPTH = 3          # encoder blocks in the paper; built here: 1
+PAPER_DEPTH = 3          # encoder blocks in the paper
+NUM_ENCODERS = PAPER_DEPTH
 SEQ_VALID = 15           # tracks
 D_MODEL = 6              # features per track
 NUM_HEADS = 2
@@ -75,7 +79,7 @@ def align(n, a):
 
 # ── Physical (padded) shapes ──
 SEQ_LEN = align(SEQ_VALID, 16)
-D_PAD = align(D_MODEL, 8)
+D_PAD = align(D_MODEL, 16)
 HEAD_DIM = align(KEY_DIM, 16)
 OUT_LANES = align(NUM_CLASSES, 64)   # one output row must fill a 64 B stream word
 BATCH = 1
@@ -83,7 +87,7 @@ ITERS = 4
 COLUMN_START = 1
 SHARED_BUFFER_NUM_BUFFERS = 1
 
-PROJECT_NAME = f'{PROJECT_NAME}_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
+PROJECT_NAME = f'{PROJECT_NAME}_{NUM_ENCODERS}enc_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
 
 # ---- Quantizers ----
 KQ = quantized_bits(8, 0, alpha=1)   # kernels, [-1, 1)
@@ -141,21 +145,23 @@ def encoder_block(x, idx):
 def build_model():
     inp = tf.keras.Input(batch_size=BATCH, shape=(SEQ_LEN, D_PAD), name='inp')
     x = QActivation(AQ, name='inp_q')(inp)
-    x = encoder_block(x, 0)
+    for i in range(NUM_ENCODERS):
+        x = encoder_block(x, i)
     if not HEAD_ON_AIE:
-        return Model(inp, x, name='btag_1enc')
+        return Model(inp, x, name=f'btag_{NUM_ENCODERS}enc')
     x = Reshape((1, SEQ_LEN * D_PAD), name='flatten')(x)   # needs a backend reshape kernel
     for i, width in enumerate(HEAD_WIDTHS):
         x = qdense(x, width, f'head_fc{i}', relu=True)
     x = qdense(x, OUT_LANES, 'head_out', out_q=SCQ)
     out = Softmax(axis=-1, name='out_softmax')(x)
-    return Model(inp, out, name='btag_1enc')
+    return Model(inp, out, name=f'btag_{NUM_ENCODERS}enc')
 
 
 def init_inference_weights(model):
     if WQ_FOLD != 1.0:
-        wq = model.get_layer('enc0_attn_q')
-        wq.set_weights([w * WQ_FOLD for w in wq.get_weights()])
+        for i in range(NUM_ENCODERS):
+            wq = model.get_layer(f'enc{i}_attn_q')
+            wq.set_weights([w * WQ_FOLD for w in wq.get_weights()])
 
 
 model = build_model()
@@ -198,11 +204,12 @@ def _pin(name, prec):
         cfg['LayerName'][name].setdefault('Precision', {})['result'] = prec
 
 
-PL_SOFTMAX = {'enc0_attn_softmax'}
+PL_SOFTMAX = {f'enc{i}_attn_softmax' for i in range(NUM_ENCODERS)}
 
-for nm in ('q', 'k', 'v'):
-    _pin(f'enc0_attn_{nm}', INT8)
-    _pin(f'enc0_attn_{nm}_linear', INT8)
+for i in range(NUM_ENCODERS):
+    for nm in ('q', 'k', 'v'):
+        _pin(f'enc{i}_attn_{nm}', INT8)
+        _pin(f'enc{i}_attn_{nm}_linear', INT8)
 
 for name in list(cfg['LayerName']):
     lc = cfg['LayerName'][name]

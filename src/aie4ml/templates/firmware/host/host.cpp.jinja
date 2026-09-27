@@ -307,12 +307,12 @@ int main(int argc, char* argv[])
                                nullptr, nullptr, nullptr{% endif %}, sizeOut{{ loop.index0 }}, n_iter);
 {% endfor %}
 {% for mover in pl_plan.host.ifm_movers %}
-    auto {{ mover.name }}_rhdl = {{ mover.name }}_khdl(in_bohdl{{ loop.index0 }}, {{ (['nullptr'] * mover.n_streams) | join(', ') }}{% if enable_pl_timing %},
+    auto {{ mover.name }}_rhdl = {{ mover.name }}_khdl(in_bohdl{{ loop.index0 }}, {{ (['nullptr'] * mover.n_streams) | join(', ') }}{% if mover.timing %},
                                nullptr, nullptr{% endif %}, sizeIn{{ loop.index0 }}, n_iter);
 {% endfor %}
 {% for mover in pl_plan.host.pl_feed_movers %}
-    //   {{ mover.name }}: (mem_in, s_out_0..{{ mover.n_streams - 1 }}, size_in, n_iter)  -- feeds {{ mover.kernel }}, no timing events
-    auto {{ mover.name }}_rhdl = {{ mover.name }}_khdl(feed_bohdl{{ loop.index0 }}, {{ (['nullptr'] * mover.n_streams) | join(', ') }}, PL_FEED{{ loop.index0 }}_SIZE_WORDS, n_iter);
+    //   {{ mover.name }}: (mem_in, s_out_0..{{ mover.n_streams - 1 }}{% if mover.timing %}, ev_first_send, ev_last_send{% endif %}, size_in, n_iter)  -- feeds {{ mover.kernel }}
+    auto {{ mover.name }}_rhdl = {{ mover.name }}_khdl(feed_bohdl{{ loop.index0 }}, {{ (['nullptr'] * mover.n_streams) | join(', ') }}{% if mover.timing %}, nullptr, nullptr{% endif %}, PL_FEED{{ loop.index0 }}_SIZE_WORDS, n_iter);
 {% endfor %}
 {% for mover in pl_plan.host.ifm_movers %}
     {{ mover.name }}_rhdl.wait();

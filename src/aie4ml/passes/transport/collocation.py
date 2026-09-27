@@ -20,11 +20,11 @@ The demonstrated idiom is absolute placement:
 
     adf::location<adf::buffer>(buf) = adf::address(col, MEMTILE_ROW, 0);
 
-On AIE-ML there is one memtile per column, on absolute row 1, holding 512 KB (a
-double-buffered buffer pins ping at offset 0 and pong at 256 KB, as AMD's radar example
-does). Giving every shared buffer its own memtile column therefore satisfies the channel
-budget by construction -- a single buffer never exceeds 6 readers/writers on its own -- and
-needs no memory-offset allocation, which a multi-buffer-per-memtile packing would.
+On AIE-ML there is one memtile per column, on absolute row 1, holding 512 KB. Buffers are
+packed: each goes to the nearest EMPTY memtile, else the nearest one that still has the DMA
+channels AND the memory for it, at the next free offset (a double-buffered buffer takes ping then pong). One
+buffer per memtile would be simpler but runs out of columns: an 8-head attention has ~46
+buffers for 37 memtiles, most with a single reader and writer.
 
 This pass stays INERT unless a conflict actually exists: if no two buffers could overrun a
 memtile by sharing it, nothing is emitted and aiecompiler places buffers exactly as before
@@ -38,6 +38,8 @@ the kernels that feed and drain it.
 
 from __future__ import annotations
 
+import math
+import re
 from itertools import combinations
 from typing import Any, Dict, List, Optional
 
@@ -48,7 +50,9 @@ from ..base import AIEPass
 MEMTILE_ROW = 1
 # A memtile is 512 KB; a double-buffered shared buffer pins ping at 0 and pong at the half.
 MEMTILE_BYTES = 0x80000
-MEMTILE_PONG_OFFSET = MEMTILE_BYTES // 2
+# Packed buffers start on this boundary. ponytail: coarse (wastes <16 KB per buffer); lower it if
+# a design runs out of memtile memory rather than DMA channels.
+BUFFER_ALIGN = 0x4000
 
 
 class PlaceSharedBuffers(AIEPass):
@@ -92,28 +96,43 @@ class PlaceSharedBuffers(AIEPass):
         device = ctx.device
         first_col = int(device.column_start)
         last_col = int(device.columns) - 1
-        free = set(range(first_col, last_col + 1))
-
-        if len(buffers) > len(free):
-            raise RuntimeError(
-                f'{len(buffers)} shared buffers need a memtile each (one buffer per memtile keeps '
-                f'every memtile inside its {mm2s} mm2s / {s2mm} s2mm DMA-channel budget), but only '
-                f'{len(free)} memtile columns are available ({first_col}..{last_col}). Lower the '
-                f'sequence length, or pack several buffers per memtile with explicit memory offsets.'
-            )
+        # Per-column usage: [mm2s channels, s2mm channels, bytes].
+        used = {col: [0, 0, 0] for col in range(first_col, last_col + 1)}
 
         # A buffer whose own demand exceeds the budget cannot fit a memtile even alone. That is
         # a different, pre-existing gap -- memtile.py splits on the 8-port stream limit, not the
-        # 6-channel DMA limit -- and giving it a private memtile is still strictly better than
-        # leaving it to be collocated. Do not reject it here; codegen-only paths emit such
-        # buffers today, and aiecompiler reports it if the graph is ever actually routed.
+        # 6-channel DMA limit -- so give it an empty memtile rather than rejecting it here;
+        # aiecompiler reports it if the graph is ever actually routed.
         placements: List[Dict[str, Any]] = []
         for buf in buffers:
-            preferred = self._preferred_column(ctx, buf)
-            col = self._nearest_free(free, preferred, first_col, last_col)
-            free.discard(col)
+            readers, writers = len(buf.get('readers', [])), len(buf.get('writers', []))
+            copies = 1 if int(buf.get('num_buffers', 2)) < 2 else 2
+            size = -(-_buffer_bytes(buf) // BUFFER_ALIGN) * BUFFER_ALIGN  # ceil to the alignment
 
-            offsets = [0] if int(buf.get('num_buffers', 2)) < 2 else [0, MEMTILE_PONG_OFFSET]
+            def fits(col):
+                r, w, b = used[col]
+                empty = (r, w, b) == (0, 0, 0)
+                in_budget = (r + readers <= mm2s and w + writers <= s2mm) or empty
+                return in_budget and b + copies * size <= MEMTILE_BYTES
+
+            candidates = [col for col in used if fits(col)]
+            if not candidates:
+                raise RuntimeError(
+                    f"shared buffer {buf['name']!r} ({readers} readers, {writers} writers, {size} B) fits no "
+                    f'memtile in columns {first_col}..{last_col} within the {mm2s} mm2s / {s2mm} s2mm '
+                    'DMA-channel and memory budget.'
+                )
+            preferred = self._preferred_column(ctx, buf)
+            target = first_col if preferred is None else min(max(int(preferred), first_col), last_col)
+            # An empty memtile first (so designs that fit one buffer per memtile place exactly as
+            # before), then the nearest one with room.
+            col = min(candidates, key=lambda c: (used[c] != [0, 0, 0], abs(c - target), c))
+
+            base = used[col][2]
+            used[col][0] += readers
+            used[col][1] += writers
+            used[col][2] += copies * size
+            offsets = [base + i * size for i in range(copies)]
             placements.append({'name': buf['name'], 'col': int(col), 'row': MEMTILE_ROW, 'offsets': offsets})
 
         return placements
@@ -135,11 +154,9 @@ class PlaceSharedBuffers(AIEPass):
                     return int(placement['col'])
         return None
 
-    @staticmethod
-    def _nearest_free(free: set, preferred: Optional[int], first_col: int, last_col: int) -> int:
-        if not free:
-            raise RuntimeError('ran out of memtile columns while placing shared buffers.')
-        if preferred is None:
-            return min(free)
-        target = min(max(int(preferred), first_col), last_col)
-        return min(free, key=lambda col: (abs(col - target), col))
+
+def _buffer_bytes(buf) -> int:
+    """Bytes of one copy of a shared buffer: its element count times the ctype width."""
+    bits = re.search(r'(\d+)', str(buf.get('ctype', '')))
+    elem = int(bits.group(1)) // 8 if bits else 4  # int8_t/uint16_t/...; float -> 4
+    return int(math.prod(int(d) for d in buf['dimension'])) * max(1, elem)

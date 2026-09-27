@@ -1,4 +1,4 @@
-"""Engine anomaly transformer (Jiang 2025), single encoder block, for the AIE4ML flow.
+"""Engine anomaly transformer (Jiang 2025), NUM_ENCODERS encoder blocks, for the AIE4ML flow.
 
 Paper architecture (the paper stacks PAPER_DEPTH blocks):
 
@@ -29,8 +29,12 @@ Physical padding (the AIE kernels have minimum tile widths)
 -----------------------------------------------------------
 * SEQ_LEN  : 50 padded to 64 (a multiple of 16). Pad rows must be zero, and the head
              Dense rows for time steps >= 50 must be zero.
-* D_PAD    : the 1-channel model width padded to 8 lanes (the Dense kernels need >= 4
-             input lanes). The host puts the signal in lane 0 and zero-fills the rest.
+* D_PAD    : the 1-channel model width padded to 16 lanes. 8 would do for the Dense
+             ops, but the residual Add and the Dense input reads work in 16-lane
+             tiles; an 8-wide buffer boundary then needs write-side DMA padding
+             (aiecompiler 77-6406) and read-side padding that exhausts the memtile
+             buffer descriptors (77-4352). The host puts the signal in lane 0 and
+             zero-fills the rest.
 * HEAD_DIM : KEY_DIM padded to 16 (smaller head dims have no matmul variant).
 * classes  : padded to 32 lanes for the output softmax; `cols_valid` masks the pad.
 When loading a trained checkpoint, zero-fill every padded weight row/column.
@@ -56,10 +60,11 @@ np.random.seed(42)
 tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
-PROJECT_NAME = 'Engine_anomaly_1enc'
+PROJECT_NAME = 'Engine_anomaly'
 
 # ── Paper hyper-parameters ──
-PAPER_DEPTH = 3          # encoder blocks in the paper; built here: 1
+PAPER_DEPTH = 3          # encoder blocks in the paper
+NUM_ENCODERS = PAPER_DEPTH
 SEQ_VALID = 50
 D_MODEL = 1
 ATTN_WIDTH = 16          # H * key_dim ("inner width 16")
@@ -76,7 +81,7 @@ def align(n, a):
 
 # ── Physical (padded) shapes ──
 SEQ_LEN = align(SEQ_VALID, 16)
-D_PAD = align(D_MODEL, 8)
+D_PAD = align(D_MODEL, 16)
 HEAD_DIM = align(KEY_DIM, 16)
 OUT_LANES = align(NUM_CLASSES, 32)
 BATCH = 1
@@ -84,7 +89,7 @@ ITERS = 4
 COLUMN_START = 1
 SHARED_BUFFER_NUM_BUFFERS = 1
 
-PROJECT_NAME = f'{PROJECT_NAME}_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
+PROJECT_NAME = f'{PROJECT_NAME}_{NUM_ENCODERS}enc_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
 
 # ---- Quantizers ----
 KQ = quantized_bits(8, 0, alpha=1)   # kernels, [-1, 1)
@@ -142,19 +147,21 @@ def encoder_block(x, idx):
 def build_model():
     inp = tf.keras.Input(batch_size=BATCH, shape=(SEQ_LEN, D_PAD), name='inp')
     x = QActivation(AQ, name='inp_q')(inp)
-    x = encoder_block(x, 0)
+    for i in range(NUM_ENCODERS):
+        x = encoder_block(x, i)
     x = Permute((2, 1), name='flatten_t')(x)               # (D_PAD, SEQ_LEN); row 0 == Flatten
     for i, width in enumerate(HEAD_WIDTHS):
         x = qdense(x, width, f'head_fc{i}', relu=True)
     x = qdense(x, OUT_LANES, 'head_out', out_q=SCQ)
     out = Softmax(axis=-1, name='out_softmax')(x)
-    return Model(inp, out, name='engine_anomaly_1enc')
+    return Model(inp, out, name=f'engine_anomaly_{NUM_ENCODERS}enc')
 
 
 def init_inference_weights(model):
     if WQ_FOLD != 1.0:
-        wq = model.get_layer('enc0_attn_q')
-        wq.set_weights([w * WQ_FOLD for w in wq.get_weights()])
+        for i in range(NUM_ENCODERS):
+            wq = model.get_layer(f'enc{i}_attn_q')
+            wq.set_weights([w * WQ_FOLD for w in wq.get_weights()])
 
 
 model = build_model()
@@ -187,11 +194,12 @@ def _pin(name, prec):
         cfg['LayerName'][name].setdefault('Precision', {})['result'] = prec
 
 
-PL_SOFTMAX = {'enc0_attn_softmax'}
+PL_SOFTMAX = {f'enc{i}_attn_softmax' for i in range(NUM_ENCODERS)}
 
-for nm in ('q', 'k', 'v'):
-    _pin(f'enc0_attn_{nm}', INT8)
-    _pin(f'enc0_attn_{nm}_linear', INT8)
+for i in range(NUM_ENCODERS):
+    for nm in ('q', 'k', 'v'):
+        _pin(f'enc{i}_attn_{nm}', INT8)
+        _pin(f'enc{i}_attn_{nm}_linear', INT8)
 
 for name in list(cfg['LayerName']):
     lc = cfg['LayerName'][name]

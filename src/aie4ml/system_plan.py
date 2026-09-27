@@ -374,7 +374,7 @@ def _pl_feed_mover_entry(spec, plio_width_bits: int) -> Dict[str, Any]:
             'n_streams': int(spec.n_in),
             'kernel_name': name,
             'ifm_per_stream': stream_bytes // _DDR_WORD_BYTES,
-            'enable_pl_timing': False,  # tick_gen is owned by the model movers
+            'enable_pl_timing': False,  # build_pl_plan hands it tick_gen's send events when timing is on
             'sequential_streams': True,
         },
         template_base='mm2s',
@@ -514,7 +514,8 @@ def build_pl_plan(
             nk.append(f'{name}:1:{name}')
             sc += [f'ai_engine_0.PLIO_ofm_{base + i}:{name}.s_in_{i}' for i in range(k)]
         # Host mover info: name + stream count (the host launch emits one nullptr per stream port).
-        ifm_info = [{'name': n, 'n_streams': int(s['n_streams'])} for n, s in zip(ifm_movers, ifm_tensors)]
+        ifm_info = [{'name': n, 'n_streams': int(s['n_streams']), 'timing': enable_pl_timing}
+                    for n, s in zip(ifm_movers, ifm_tensors)]
         ofm_info = [{'name': n, 'n_streams': int(s['n_streams'])} for n, s in zip(ofm_movers, ofm_tensors)]
         host = {'timing_kernel': None, 'cycles': [], 'ifm_movers': ifm_info, 'ofm_movers': ofm_info}
         if enable_pl_timing:
@@ -553,8 +554,19 @@ def build_pl_plan(
                 sc += [f"{feed['name']}.s_out_{i}:{spec.name}.s_in_{i}" for i in range(spec.n_in)]
                 pl_feed_movers.append(
                     {'name': feed['name'], 'n_streams': int(spec.n_in), 'kernel': spec.name,
-                     'ifm_per_stream': int(feed['context']['ifm_per_stream'])}
+                     'ifm_per_stream': int(feed['context']['ifm_per_stream']), 'timing': False}
                 )
+        if enable_pl_timing and pl_feed_movers:
+            # An inference now STARTS at the feed mover (DDR -> input-adjacent PL kernel), not at the
+            # model mover, which only fills the on-chip residual ahead of time. Timestamp the send
+            # side there, else the round trip also counts the host's launch of the feed mover.
+            feed_k = pl_feed_movers[0]['name']
+            sc = [line.replace(f'{ifm_k}.ev_', f'{feed_k}.ev_') for line in sc]
+            for k in kernels:
+                if k['name'] in (ifm_k, feed_k):
+                    k['context']['enable_pl_timing'] = k['name'] == feed_k
+            for m in host['ifm_movers'] + pl_feed_movers:
+                m['timing'] = m['name'] == feed_k
         # DDR -> PL movers for input-adjacent compute kernels, index-aligned with data.h's
         # pl_feed<i>_packed (host_data_context).
         host['pl_feed_movers'] = pl_feed_movers

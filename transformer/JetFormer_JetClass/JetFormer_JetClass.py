@@ -225,6 +225,10 @@ for name in list(cfg['LayerName']):
         lc['cols_valid'] = SEQ_VALID
         if name in PL_SOFTMAX:
             lc['run_on'] = 'pl'
+            # hls4ml ReuseFactor of each per-head PL softmax (multipliers = SEQ_LEN / RF). The
+            # default RF=1 is fully parallel: 320 DSP per head, 8 heads = 2560 > the VEK280's 1312.
+            # RF=16 (the board-verified ViT setting) needs ~1/16 of that.
+            lc['pl_reuse_factor'] = 16
     elif name.endswith(('_res1', '_res2')):
         _pin(name, INT8)          # residual Add: lhs/rhs/output share int8 storage
     elif name.endswith('_ffn_fc1'):

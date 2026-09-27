@@ -1,4 +1,4 @@
-"""Gravitational-wave transformer (Jiang 2025), single encoder block, for the AIE4ML flow.
+"""Gravitational-wave transformer (Jiang 2025), NUM_ENCODERS encoder blocks, for the AIE4ML flow.
 
 Paper architecture (post-LN; the paper stacks PAPER_DEPTH blocks):
 
@@ -57,10 +57,11 @@ np.random.seed(42)
 tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
-PROJECT_NAME = 'Gravitational_wave_1enc'
+PROJECT_NAME = 'Gravitational_wave'
 
 # ── Paper hyper-parameters ──
-PAPER_DEPTH = 2          # encoder blocks in the paper; built here: 1
+PAPER_DEPTH = 2          # encoder blocks in the paper
+NUM_ENCODERS = 3         # built here (deliberately deeper than the paper)
 SEQ_VALID = 100
 D_MODEL = 2
 ATTN_WIDTH = 32          # H * key_dim ("inner width 32")
@@ -84,7 +85,7 @@ ITERS = 4
 COLUMN_START = 1
 SHARED_BUFFER_NUM_BUFFERS = 1
 
-PROJECT_NAME = f'{PROJECT_NAME}_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
+PROJECT_NAME = f'{PROJECT_NAME}_{NUM_ENCODERS}enc_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
 
 # ---- Quantizers ----
 KQ = quantized_bits(8, 0, alpha=1)   # kernels, [-1, 1)
@@ -148,17 +149,19 @@ def encoder_block(x, idx):
 def build_model():
     inp = tf.keras.Input(batch_size=BATCH, shape=(SEQ_LEN, D_PAD), name='inp')
     x = QActivation(AQ, name='inp_q')(inp)
-    x = encoder_block(x, 0)
+    for i in range(NUM_ENCODERS):
+        x = encoder_block(x, i)
     for i, width in enumerate(HEAD_WIDTHS):               # per time step, as in the paper table
         x = qdense(x, width, f'head_fc{i}', relu=True)
     out = qdense(x, OUT_LANES, 'head_out', out_q=SCQ)     # logit in lane 0; sigmoid on host
-    return Model(inp, out, name='gw_1enc')
+    return Model(inp, out, name=f'gw_{NUM_ENCODERS}enc')
 
 
 def init_inference_weights(model):
     if WQ_FOLD != 1.0:
-        wq = model.get_layer('enc0_attn_q')
-        wq.set_weights([w * WQ_FOLD for w in wq.get_weights()])
+        for i in range(NUM_ENCODERS):
+            wq = model.get_layer(f'enc{i}_attn_q')
+            wq.set_weights([w * WQ_FOLD for w in wq.get_weights()])
 
 
 model = build_model()
@@ -191,12 +194,13 @@ def _pin(name, prec):
         cfg['LayerName'][name].setdefault('Precision', {})['result'] = prec
 
 
-PL_SOFTMAX = {'enc0_attn_softmax'}
-PL_LAYERNORM = {'enc0_ln1', 'enc0_ln2'}
+PL_SOFTMAX = {f'enc{i}_attn_softmax' for i in range(NUM_ENCODERS)}
+PL_LAYERNORM = {f'enc{i}_{ln}' for i in range(NUM_ENCODERS) for ln in ('ln1', 'ln2')}
 
-for nm in ('q', 'k', 'v'):
-    _pin(f'enc0_attn_{nm}', INT8)
-    _pin(f'enc0_attn_{nm}_linear', INT8)
+for i in range(NUM_ENCODERS):
+    for nm in ('q', 'k', 'v'):
+        _pin(f'enc{i}_attn_{nm}', INT8)
+        _pin(f'enc{i}_attn_{nm}_linear', INT8)
 
 for name in list(cfg['LayerName']):
     lc = cfg['LayerName'][name]
