@@ -204,6 +204,7 @@ class AIEBackend(Backend):
         pl_data_mover_mode='benchmark',
         shared_buffer_num_buffers=2,
         attention_vertical_keepout=True,
+        dense_vertical_keepout=True,
         trace_ir=False,
         **_,
     ):
@@ -250,6 +251,7 @@ class AIEBackend(Backend):
                 'RowStart': row_start_val,
                 'SharedBufferNumBuffers': int(shared_buffer_num_buffers),
                 'AttentionVerticalKeepout': bool(attention_vertical_keepout),
+                'DenseVerticalKeepout': bool(dense_vertical_keepout),
                 'PLIOWidthBits': plio_width,
                 'PLClockFreqMHz': pl_freq,
                 **({'PLComputeClockFreqMHz': float(pl_compute_clock_freq_mhz)}

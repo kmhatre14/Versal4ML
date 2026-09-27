@@ -539,6 +539,9 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
         # Opt-in: drop the vertical keepout on attention head kernels (see DeviceSpec).
         if not ctx.device.attention_vertical_keepout and node.op_type in ('matmul', 'softmax'):
             rect.keepout_top = rect.keepout_bottom = 0
+        # Opt-in: drop it on the single-row Dense / elementwise Add kernels too.
+        if not ctx.device.dense_vertical_keepout and node.op_type in ('dense', 'add'):
+            rect.keepout_top = rect.keepout_bottom = 0
 
         placement_hint = node.directives.get('placement', {})
         anchor: Optional[Tuple[int, int]] = None

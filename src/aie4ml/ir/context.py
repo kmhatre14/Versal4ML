@@ -92,6 +92,11 @@ class DeviceSpec:
     # (aiecompiler 35-3166) but costs a 2x3 block per kernel; multi-head, multi-layer graphs
     # can run out of array. False drops it for those kernels only.
     attention_vertical_keepout: bool = True
+    # Same 1-row top/bottom keepout, for the single-row Dense and elementwise Add kernels.
+    # Each such kernel then blocks a 2x3 region, which caps deep encoder stacks well below
+    # the array's core count (a 6-encoder JetFormer-tiny needs ~305 of 296 cells with it).
+    # False drops it for those kernels only; the router may then need to work harder.
+    dense_vertical_keepout: bool = True
     # Concrete Vitis FPGA part string (e.g. 'xcve2802-vsvh1760-2MP-e-S'), 
     part: str = ''
     # PL on-chip budget for the data mover preload buffers, as block geometry. The buffers are
@@ -143,6 +148,7 @@ class DeviceSpec:
             max_mem_s2mm_channels=int(cfg.get('MaxMemTileS2MMChannels', 6)),
             shared_buffer_num_buffers=int(cfg.get('SharedBufferNumBuffers', 2)),
             attention_vertical_keepout=bool(cfg.get('AttentionVerticalKeepout', True)),
+            dense_vertical_keepout=bool(cfg.get('DenseVerticalKeepout', True)),
             part=str(cfg.get('Part', '') or ''),
             uram_total_bytes=int(uram.get('TotalBytes', 0)),
             uram_block_bytes=int(uram.get('BlockBytes', 0)),
