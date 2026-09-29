@@ -12,22 +12,15 @@ from qkeras import QDense, QActivation, quantized_bits, quantized_relu
 import hls4ml
 from keras.utils import plot_model
 
-# Custom ViT layers (QMatMul / TakeClassToken) + their hls4ml/AIE registration.
-# The AIE backend keeps this multi-head-attention architecture intact and lowers
-# the batched 4-D QMatMul into per-head rank-2 matmul instances automatically.
 from aie_vit_ext import QMatMul, TakeClassToken, register_aie_vit_extensions
 register_aie_vit_extensions()
 
 np.random.seed(42)
 tf.random.set_seed(42)
 
-
 PLATFORM = 'xilinx_vek280_base_202520_1'
 
-# Base name; a "_s{SEQ_LEN}_d{EMBED_DIM}_h{NUM_HEADS}" suffix is appended once the
-# config constants are defined, so the project dir always reflects the real shapes.
-# === ParT: 6 layers (reduced from 10 to fit the AIE array), d=128, 8 heads, head_dim=16, FFN 4x (hidden=512), seq_len=128 ===
-PROJECT_NAME = 'ParT'
+PROJECT_NAME = 'ParT_1encoder'
 
 # Quantized ViT-Tiny (QKeras)
 # **Vision Transformer (ViT-Tiny)** using the QKeras functional API.
@@ -48,9 +41,6 @@ BQ = quantized_bits(8, 2, alpha=1)   # biases, [-4, 4)
 AQ = quantized_bits(8, 2)            # generic activations (signed), [-4, 4)
 SQ = quantized_relu(8, 0)            # softmax outputs: unsigned [0, 1), full 8-bit resolution
 SCQ = quantized_bits(8, 4)           # attention scores / logits, [-16, 16) — calibrate on real data
-
-# QMatMul is imported from aie_vit_ext (registered with hls4ml + the AIE backend).
-
 
 def mlp_block(x, dim, hidden, prefix):
     """Encoder MLP: Dense → GELU-ish ReLU → Dense (the blue MLP block)."""
@@ -192,7 +182,7 @@ NUM_HEADS = 8                    # head_dim = EMBED_DIM // NUM_HEADS = 16
 BATCH = 1
 ITERS = 4
 NUM_CLASSES = 10
-NUM_ENCODERS = 6                    # transformer layers (reduced from 10 to fit the AIE array)
+NUM_ENCODERS = 1                    # transformer layers (reduced from 10 to fit the AIE array)
 FFN_MULT = 4                        # FFN hidden = FFN_MULT * EMBED_DIM = 512
 
 # The VEK280 catalog reserves the leftmost columns (ColumnStart=7), leaving 31 of 38

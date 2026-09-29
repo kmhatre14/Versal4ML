@@ -23,7 +23,8 @@ def dump_pipeline_ir(ctx, destination: Path) -> None:
         'physical': serialize_physical_ir(ctx.ir.physical),
     }
 
-    destination.write_text(json.dumps(data, indent=2))
+    # Enums (e.g. a QuantIntent's rounding mode inside a PL subgraph cut) are written as their value.
+    destination.write_text(json.dumps(data, indent=2, default=lambda o: getattr(o, 'value', str(o))))
 
 
 def serialize_logical_node(node: OpNode) -> Dict[str, Any]:

@@ -16,6 +16,7 @@ appended:
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from typing import List
@@ -31,6 +32,18 @@ _HLS4ML_KERNEL = 'hls4ml_kernel'
 
 # CU names for data movers and tick gen
 _RESERVED_CU_NAMES = frozenset({'mm2s', 's2mm', 'tick_gen', 'traffic_gen', 'ddr_pl_aie_datamover'})
+# v++ caps 'kernel:cu' at 64 characters, and system.cfg names each CU after its kernel, so a kernel
+# name may be at most 31 characters -- 26 for a kernel with a '<name>_mm2s' feed mover.
+_MAX_CU_NAME = 31
+_FEED_MOVER_SUFFIX = len('_mm2s')
+
+
+def _fit_cu_name(name: str, limit: int) -> str:
+    """Shorten ``name`` to ``limit`` characters with a stable hash suffix (keeps names unique)."""
+    if len(name) <= limit:
+        return name
+    digest = hashlib.md5(name.encode()).hexdigest()[:8]
+    return f'{name[: limit - len(digest) - 1]}_{digest}'
 
 
 @dataclass(frozen=True)
@@ -193,7 +206,8 @@ def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
     # be unique in system.cfg. Frontend nodes are named '<layer>_aie', so stripping the suffix
     # keeps the classic single-layer CU name identical to the layer name.
     node_base = cut.node_name[: -len('_aie')] if cut.node_name.endswith('_aie') else cut.node_name
-    name = sanitize_identifier(node_base)
+    limit = _MAX_CU_NAME - (_FEED_MOVER_SUFFIX if input_mover_tensor else 0)
+    name = _fit_cu_name(sanitize_identifier(node_base), limit)
     if name in _RESERVED_CU_NAMES:
         raise ValueError(
             f'{cut.source_layer}: a PL layer cannot be named {name!r} -- that CU name is reserved '

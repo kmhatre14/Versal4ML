@@ -113,6 +113,10 @@ class PLCut:
     reduces_features: bool = False  # op reduces over the feature axis (softmax/layer_norm), so the PL
     # kernel needs COMPLETE feature rows per stream. When True, the transport delivers the cut
     # batch-split (row-complete) instead of the default feature-split (see materialize row-join).
+    # A SUBGRAPH cut (several back-to-back PL layers fused into one kernel): the member layers in
+    # order, each with its output precision (the tensors between members leave the IR). Empty for a
+    # single-layer cut.
+    members: Tuple[Tuple[str, Any], ...] = ()
 
 
 @dataclass
