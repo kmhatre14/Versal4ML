@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict
+from typing import Any, ClassVar, Dict
 
 from ....aie_types import FloatIntent
-from ....ir.graph import STAGING_CONTRACTS, OpImplInstance, OpNode, input_tensor_for_role
-from ...base import OpImplFootprint, OpImplVariant
-from ...common_types import PortBinding, PortMap
+from ....ir.graph import ExecutionInstance, OpNode, input_tensor_for_role
+from ...base import BufferLocation, OpImplFootprint, OpImplVariant, row_flow
+from ...common_types import PortBinding, PortMap, kernel_endpoints
 from ...registry import register_variant
 from ...utils import (
     ParallelismConfig,
@@ -28,34 +28,38 @@ from ...utils.precision import (
     storage_bytes_for_spec,
 )
 from .common import elementwise_vec_size
-from .config import AddConfig
+from .config import AddConfig, AddFlags
 
 
 def _select_preserved_staging(tensor_names, input_contracts):
+    """Pick the producer staging this add inherits its geometry from, and the name it came from."""
+
     primary_name = next((n for n in tensor_names if n in input_contracts), None)
     if primary_name is None:
-        return None, {}
+        return None, None, {}
     primary = input_contracts[primary_name].port_staging
     patches = {
         n: 'memtile' for n in tensor_names if n in input_contracts and input_contracts[n].port_staging != primary
     }
-    return primary, patches
+    return primary, primary_name, patches
 
 
 @register_variant
 class AddOpImplVariant(OpImplVariant):
     variant_id = 'add.v1'
     op_type = 'add'
+    kernel_transposes_microtile = True
     graph_header = 'elementwise_add_graph.h'
     graph_name = 'elementwise_add_graph'
     param_template = 'elementwise_add'
     plevel = 10
+    supported_directives: ClassVar[frozenset] = frozenset({'parallelism'})
 
-    def matches(self, _node: OpNode, device) -> bool:
-        return device.generation in ('AIE-ML', 'AIE-MLV2')
+    def matches(self, _node: OpNode, device, _directives) -> bool:
+        return device.generation in ('AIE', 'AIE-ML', 'AIE-MLV2')
 
-    def resolve(self, node: OpNode, device, directives=None) -> AddConfig:
-        io_route, input_contracts, parallel_cfg = parse_directives(directives)
+    def resolve(self, node: OpNode, device, directives, input_contracts) -> AddConfig:
+        io_route, parallel_cfg = parse_directives(directives)
 
         lhs_tensor = input_tensor_for_role(node, 'lhs')
         rhs_tensor = input_tensor_for_role(node, 'rhs')
@@ -64,36 +68,27 @@ class AddOpImplVariant(OpImplVariant):
             input_contracts,
             [lhs_tensor.name, rhs_tensor.name],
         )
-        preserved_staging, staging_patches = _select_preserved_staging(
+        preserved_staging, geometry_tensor, staging_patches = _select_preserved_staging(
             (lhs_tensor.name, rhs_tensor.name),
             input_contracts,
         )
-
-        # Explicit contract override. By default the add adopts its LHS producer's
-        # contract, which for a Dense LHS means 'inner' (ports partition the feature
-        # axis). A row (token) decomposition downstream needs the add's output ports to
-        # partition the TOKEN axis instead, which no producer will ever hand it. Forcing
-        # 'outer' re-stages every mismatched input through a memtile (the same patch
-        # resolve_input_contract already emits for a natural conflict) and drops the
-        # preserved staging -- a re-tiled input cannot keep its producer's port layout,
-        # so cas_num falls back to the parallelism directive.
-        forced_contract = (directives or {}).get('staging_contract')
-        if forced_contract is not None:
-            forced = str(forced_contract)
-            if forced not in STAGING_CONTRACTS:
-                raise ValueError(
-                    f'{node.name}: staging_contract={forced!r} is not one of {sorted(STAGING_CONTRACTS)}.'
-                )
-            if forced != staging_contract:
-                conflict_patches = {
-                    name: 'memtile'
-                    for name in (lhs_tensor.name, rhs_tensor.name)
-                    if name in input_contracts and input_contracts[name].contract != forced
-                }
-                staging_patches = {}
-                preserved_staging = None
-                staging_contract = forced
-
+        # BUFFER-order data for `geometry_tensor`; its view decodes the shared VIEW-order geometry.
+        inherited_view = None
+        if preserved_staging is not None:
+            inherited_view = build_tensor_view_from_staging(
+                node,
+                lhs_tensor if geometry_tensor == lhs_tensor.name else rhs_tensor,
+                'inputs',
+                preserved_staging[0],
+            )
+        # A transposed operand crosses a memtile anyway, and a memtile can re-shard. Inheriting
+        # would express the partition in the producer's axes, costing a second memtile at the
+        # next row-wise reduction. Re-shard here: keep the microtile, drop the partition.
+        microtile_override = None
+        if inherited_view is not None and inherited_view.is_transposed:
+            staging_patches = {**staging_patches, geometry_tensor: 'memtile'}
+            microtile_override = inherited_view.microtile
+            inherited_view = None
         route_patches = {**conflict_patches, **staging_patches}
         if route_patches:
             io_route = {**io_route, 'inputs': {**io_route.get('inputs', {}), **route_patches}}
@@ -109,14 +104,23 @@ class AddOpImplVariant(OpImplVariant):
         is_float = isinstance(lhs_tensor.precision, FloatIntent)
         vec_size = elementwise_vec_size(precision['lhs'], device)
         bank_bytes = int(device.bank_mem_bytes)
-        max_rows = max(1, int(device.rows))
+        max_rows = max(1, int(device.rows) - int(device.row_start))
         elem_bytes = storage_bytes_for_spec(precision['lhs'])
 
-        if preserved_staging is not None:
-            port0 = preserved_staging[0]
+        if inherited_view is not None:
             cas_num = len(preserved_staging)
-            io_views = {t.name: build_tensor_view_from_staging(node, t, 'inputs', port0) for t in node.inputs}
-            io_views.update({t.name: build_tensor_view_from_staging(node, t, 'outputs', port0) for t in node.outputs})
+            io_views = build_io_views(
+                node,
+                list(node.inputs),
+                list(node.outputs),
+                full_inner=inherited_view.full_inner,
+                full_outer=inherited_view.full_outer,
+                tile_inner=inherited_view.tile_inner,
+                tile_outer=inherited_view.tile_outer,
+                tile_inner_raw=inherited_view.tile_raw_inner,
+                tile_outer_raw=inherited_view.tile_raw_outer,
+                microtile=inherited_view.microtile,
+            )
         elif staging_contract == 'inner':
             full_inner, outer_prefix, last_outer = extract_inner_outer(lhs_shape)
             full_inner = align_up(full_inner, vec_size)
@@ -131,7 +135,7 @@ class AddOpImplVariant(OpImplVariant):
                 input_contracts=input_contracts,
                 primary_tensor_name=lhs_tensor.name,
                 contract='inner',
-                require_match=True,
+                require_match=microtile_override is None,
             )
             io_views = build_io_views(
                 node,
@@ -143,6 +147,7 @@ class AddOpImplVariant(OpImplVariant):
                 tile_outer=last_outer,
                 tile_inner_raw=ceildiv(raw_inner, cas_num),
                 tile_outer_raw=last_outer,
+                microtile=microtile_override,
             )
         else:
             full_inner, outer_prefix, last_outer = extract_inner_outer(lhs_shape)
@@ -168,7 +173,27 @@ class AddOpImplVariant(OpImplVariant):
                 tile_outer=tile_outer,
                 tile_inner_raw=raw_inner,
                 tile_outer_raw=tile_outer,
+                microtile=microtile_override,
             )
+
+        # The DMA walks a transposed operand's grid in view order; the kernel does the block.
+        flags = AddFlags(
+            transpose_lhs=io_views[lhs_tensor.name].is_transposed,
+            transpose_rhs=io_views[rhs_tensor.name].is_transposed,
+        )
+        microtile = io_views[lhs_tensor.name].microtile
+        # Re-deriving a descriptor can lose the producer's exact partition offsets and traversal.
+        # Keep inherited staging authoritative for matching, non-transposed inputs.
+        preserved_tensors = tuple(
+            t.name
+            for t in (lhs_tensor, rhs_tensor)
+            if preserved_staging is not None
+            and t.name in input_contracts
+            and input_contracts[t.name].port_staging == preserved_staging
+            and not io_views[t.name].is_transposed
+        )
+        if (flags.transpose_lhs or flags.transpose_rhs) and microtile is not None:
+            vec_size = int(microtile.outer) * int(microtile.inner)
 
         if is_float:
             shift, accumulator_tag, rounding_mode = 0, 'accfloat', 'conv_even'
@@ -179,15 +204,18 @@ class AddOpImplVariant(OpImplVariant):
 
         return AddConfig(
             precision=precision,
-            parallelism=ParallelismConfig(cas_num=int(cas_num)),
+            parallelism=ParallelismConfig(cas_num=int(cas_num), contract=staging_contract),
             vec_size=vec_size,
             io_views=io_views,
             io_route=io_route,
             shift=shift,
             accumulator_tag=accumulator_tag,
             rounding_mode=rounding_mode,
-            staging_contract=staging_contract,
+            alternating_horizontal=device.cascade_layout == 'alternating_horizontal',
             preserved_staging=preserved_staging,
+            preserved_tensors=preserved_tensors,
+            flags=flags,
+            microtile=microtile,
         )
 
     def validate_config(self, node: OpNode, config: AddConfig, _device) -> None:
@@ -199,35 +227,55 @@ class AddOpImplVariant(OpImplVariant):
                     f'does not match output_port_count {port_count}.'
                 )
 
-    def build_template_params(self, node: OpNode, config: AddConfig):
+    def kernel_params(self, node: OpNode, config: AddConfig):
         lhs_view = config.io_views[input_tensor_for_role(node, 'lhs').name]
         params = {f: getattr(config, f) for f in config.__dataclass_fields__}
-        params.update(tile_elements=int(math.prod(lhs_view.tile)))
+        params['tile_elements'] = int(math.prod(lhs_view.tile))
         return params
 
     def describe_input_staging(self, _node, config, tensor_name, port, buf_dims=None, _producer=None):
-        if config.preserved_staging is not None:
-            return dict(config.preserved_staging[int(port)])
-        return describe_partition_staging(config.io_views[tensor_name], port, 'read', config.staging_contract, buf_dims)
-
-    def describe_output_staging(self, node, config, tensor_name, port, buf_dims=None):
-        if config.preserved_staging is not None:
+        if tensor_name in config.preserved_tensors:
             return dict(config.preserved_staging[int(port)])
         return describe_partition_staging(
-            config.io_views[tensor_name], port, 'write', config.staging_contract, buf_dims
+            config.io_views[tensor_name],
+            port,
+            'read',
+            config.parallelism.contract,
+            buf_dims,
+        )
+
+    def describe_output_staging(self, node, config, tensor_name, port, buf_dims=None):
+        return describe_partition_staging(
+            config.io_views[tensor_name],
+            port,
+            'write',
+            config.parallelism.contract,
+            buf_dims,
         )
 
     def output_staging_contract(self, node, config: AddConfig, tensor_name: str):
-        return str(config.staging_contract)
+        return str(config.parallelism.contract)
 
-    def pack(self, inst: OpImplInstance) -> Dict[str, Any]:
+    def pack(self, inst: ExecutionInstance) -> Dict[str, Any]:
         return {}
 
-    def get_artifacts(self, inst: OpImplInstance):
+    def get_artifacts(self, inst: ExecutionInstance):
         return []
 
     def footprint(self, node: OpNode, config: AddConfig) -> OpImplFootprint:
-        return OpImplFootprint(width=1, height=config.parallelism.cas_num, extras={'keepout_left': 1})
+        return OpImplFootprint(
+            width=1,
+            height=int(config.parallelism.cas_num),
+        )
+
+    def buffer_locations(self, _node: OpNode, config: AddConfig, anchor_row: int):
+        locations = []
+        for row in range(int(config.parallelism.cas_num)):
+            flow = row_flow(config.alternating_horizontal, int(anchor_row) + row, 1)
+            locations.append(BufferLocation('in1', row, flow.input_col, row, (0, 3)))
+            locations.append(BufferLocation('in2', row, 0, row, (1, 2)))
+            locations.append(BufferLocation('out1', row, flow.output_col, row, (0, 3)))
+        return tuple(locations)
 
     def build_ports(self, node: OpNode, config: AddConfig):
         lhs_tensor = input_tensor_for_role(node, 'lhs')
@@ -235,8 +283,8 @@ class AddOpImplVariant(OpImplVariant):
         n = int(config.parallelism.cas_num)
         return PortMap(
             inputs={
-                lhs_tensor.name: PortBinding(group='in1', count=n),
-                rhs_tensor.name: PortBinding(group='in2', count=n),
+                lhs_tensor.name: PortBinding('in1', n, endpoints=kernel_endpoints(n, 'in[0]')),
+                rhs_tensor.name: PortBinding('in2', n, endpoints=kernel_endpoints(n, 'in[1]')),
             },
-            outputs={node.outputs[0].name: PortBinding(group='out1', count=n)},
+            outputs={node.outputs[0].name: PortBinding('out1', n, endpoints=kernel_endpoints(n, 'out[0]'))},
         )

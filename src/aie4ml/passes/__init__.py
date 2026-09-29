@@ -1,6 +1,7 @@
 """Optimizer passes specific to the AIE backend."""
 
 from .base import AIEPass, run_aie_passes
+from .choose_parallelism import ChooseParallelism
 from .compact_buffer_rank import CompactBufferRank
 from .concat_materialize import MaterializeConcatBuffers
 from .decompose_batched_matmul import DecomposeBatchedMatmul
@@ -11,6 +12,8 @@ from .fold_scale import FoldScale
 from .fold_views import FoldViewOps
 from .force_float_mode import ForceFloatMode
 from .fuse_activation import FuseActivationCasts
+from .fuse_pool import FusePool
+from .legalize_layouts import LegalizeLayouts
 from .pack import PackKernelArtifacts
 from .pl_excise import ExcisePLNodes
 from .placement import PlaceKernels
@@ -24,13 +27,16 @@ from .transport import (
     MaterializeMemoryPlan,
     PlaceSharedBuffers,
 )
+from .verify_physical import VerifyPhysicalPlan
 
 __all__ = [
+    'ChooseParallelism',
     'AIEPass',
     'run_aie_passes',
     'DecomposeBatchedMatmul',
     'DecomposeMlpRows',
     'FuseActivationCasts',
+    'FusePool',
     'FoldApplyAlpha',
     'FoldBias',
     'FoldScale',
@@ -39,9 +45,11 @@ __all__ = [
     'ExcisePLNodes',
     'CompactBufferRank',
     'LegalizeFanoutEntries',
+    'LegalizeLayouts',
     'LegalizeMemtilePortLimits',
     'MaterializeConcatBuffers',
     'Resolve',
+    'VerifyPhysicalPlan',
     'PackKernelArtifacts',
     'PlaceKernels',
     'CollectMemoryEntries',

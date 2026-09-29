@@ -6,11 +6,10 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from ...aie_types import FloatFormat, FloatIntent, QuantIntent, RoundingMode, SaturationMode
-from ...device_catalog import load_device_catalog
+from ...device_catalog import resolve_device
 from ...ir import BackendPolicies
-from ...ir.context import AIEBackendContext, DeviceSpec, ProjectConfig
+from ...ir.context import AIEBackendContext, ProjectConfig
 from ...system_plan import normalize_pl_config
-from ..common import register_default_traits
 
 
 def require_onnx():
@@ -39,74 +38,6 @@ def shape_from_value_info(value_info) -> Tuple[int, ...]:
     return tuple(dims)
 
 
-def normalize_directives(name: str, raw: Any) -> Dict[str, Any]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise TypeError(f'{name}: layer directives must be a dict.')
-
-    directives: Dict[str, Any] = {}
-
-    if 'placement' in raw:
-        placement_cfg = raw['placement']
-        if not isinstance(placement_cfg, dict):
-            raise TypeError(f'{name}: placement override must be a dict.')
-        placement: Dict[str, int] = {}
-        if 'col' in placement_cfg:
-            placement['col'] = int(placement_cfg['col'])
-        if 'row' in placement_cfg:
-            placement['row'] = int(placement_cfg['row'])
-        if placement:
-            directives['placement'] = placement
-
-    if 'microtiling' in raw:
-        tiling_cfg = raw['microtiling']
-        if not isinstance(tiling_cfg, dict):
-            raise TypeError(f'{name}: tiling override must be a dict.')
-        tiling: Dict[str, int] = {}
-        for key in ('microtile_m', 'microtile_k', 'microtile_n'):
-            if key in tiling_cfg:
-                tiling[key] = int(tiling_cfg[key])
-        if tiling:
-            directives['microtiling'] = tiling
-
-    if 'parallelism' in raw:
-        parallel_cfg = raw['parallelism']
-        if not isinstance(parallel_cfg, dict):
-            raise TypeError(f'{name}: parallelism override must be a dict.')
-        parallelism: Dict[str, int] = {}
-        for key in ('cas_num', 'cas_length', 'parallel_factor'):
-            if key in parallel_cfg:
-                parallelism[key] = int(parallel_cfg[key])
-        if parallelism:
-            directives['parallelism'] = parallelism
-
-    if 'io_route' in raw:
-        io_route = raw['io_route']
-        if not isinstance(io_route, dict):
-            raise TypeError(f'{name}: io_route override must be a dict.')
-        directives['io_route'] = dict(io_route)
-
-    if 'approximation' in raw:
-        directives['approximation'] = str(raw['approximation'])
-
-    if 'hccs' in raw:
-        hccs_cfg = raw['hccs']
-        if not isinstance(hccs_cfg, dict):
-            raise TypeError(f'{name}: hccs override must be a dict.')
-        directives['hccs'] = dict(hccs_cfg)
-
-    # Execution domain: 'aie' (default) or 'pl' (offload to the FPGA fabric; cuts the AIE graph).
-    if 'run_on' in raw:
-        run_on = str(raw['run_on']).lower()
-        if run_on not in ('aie', 'pl'):
-            raise ValueError(f"{name}: run_on must be 'aie' or 'pl', got {run_on!r}.")
-        if run_on == 'pl':
-            directives['run_on'] = 'pl'
-
-    return directives
-
-
 def resolve_project_name(model_path, model_proto, project_name: Optional[str]) -> str:
     if project_name:
         return project_name
@@ -124,14 +55,7 @@ def create_context(config: Dict[str, Any], output_dir, project_name: str, stamp,
     if not part_name:
         raise KeyError('ONNX frontend requires Part or AIEConfig.Part in the config dict.')
 
-    catalog = load_device_catalog()
-    device_entry = catalog.get(part_name, {}) or catalog.get(str(part_name).lower(), {})
-    merged = dict(device_entry)
-    merged.update(aie_cfg)
-    if 'Generation' not in merged:
-        merged['Generation'] = device_entry.get('Generation', '')
-
-    device = DeviceSpec.from_config(str(part_name), merged)
+    device, merged = resolve_device(part_name, aie_cfg)
     policies = BackendPolicies(
         fusion=dict(config.get('AIEFusionPolicy', {}) or {}),
         decomposition=dict(config.get('AIEDecompositionPolicy', {}) or {}),
@@ -156,7 +80,6 @@ def create_context(config: Dict[str, Any], output_dir, project_name: str, stamp,
         project_config=project_config,
         aie_config=resolved_aie_config,
     )
-    register_default_traits(ctx)
     return ctx
 
 
@@ -225,13 +148,25 @@ def dequantize_data(
     return (np.asarray(data, dtype=np.float64) - float(zero)) * scale
 
 
+def _narrow_float_name(dtype) -> str:
+    """Name of a sub-fp32 float dtype, across both onnx representations.
+
+    onnx >= 1.18 returns real ml_dtypes scalars ('bfloat16', 'float8_e4m3fn'); older onnx
+    returns a structured view over the raw integer, whose single field carries the name
+    ('bfloat16', 'e4m3fn').
+    """
+
+    return dtype.names[0] if dtype.names else str(dtype)
+
+
 def intent_from_initializer(data: np.ndarray, node_name: str):
     dtype = np.asarray(data).dtype
     if dtype == np.dtype(np.float32):
         return FloatIntent(width=32, format=FloatFormat.FP32)
-    if str(dtype) == 'bfloat16':
+    name = _narrow_float_name(dtype)
+    if name == 'bfloat16':
         return FloatIntent(width=16, format=FloatFormat.BF16)
-    if str(dtype) == 'float8_e4m3fn':
+    if name in ('float8_e4m3fn', 'e4m3fn'):
         return FloatIntent(width=8, format=FloatFormat.FP8_E4M3)
     raise ValueError(
         f'{node_name}: direct initializer inputs must be float32/bfloat16/fp8_e4m3, '

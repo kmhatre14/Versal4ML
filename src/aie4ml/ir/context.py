@@ -5,45 +5,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Union
 
 from .graph import AIEPipelineIR
 
 CONTEXT_ATTR = '_aie_backend_context'
-
-
-@dataclass
-class TraitDefinition:
-    """Describes an optional capability attached to IR nodes."""
-
-    name: str
-    dialects: Tuple[str, ...]
-    fields: Tuple[str, ...] = ()
-    description: str = ''
-
-    def supports(self, dialect: str) -> bool:
-        return not self.dialects or dialect in self.dialects
-
-
-@dataclass
-class TraitRegistry:
-    """Central registry of trait definitions."""
-
-    _traits: Dict[str, TraitDefinition] = field(default_factory=dict)
-
-    def register(self, trait: TraitDefinition) -> None:
-        self._traits[trait.name] = trait
-
-    def get(self, name: str) -> TraitDefinition:
-        try:
-            return self._traits[name]
-        except KeyError as exc:
-            raise KeyError(f'Unknown trait "{name}".') from exc
-
-    def supported_for(self, dialect: str) -> List[TraitDefinition]:
-        return [trait for trait in self._traits.values() if trait.supports(dialect)]
 
 
 @dataclass
@@ -57,20 +27,51 @@ class BackendPolicies:
     tensors_have_batch: bool = False
 
 
+@dataclass(frozen=True)
+class RamPool:
+    """One PL on-chip RAM pool: its blocks, and one block's Depth x WidthBits."""
+
+    blocks: int
+    depth: int
+    width_bits: int
+
+
 @dataclass
 class DeviceSpec:
-    """Model-level device specification published to passes."""
+    """Model-level device specification published to passes: the facts aie_devices.json gives for a platform
+    or part (aie4ml.device_catalog), with the user's AIEConfig choices over them. Every fact is required."""
 
     platform: str
+    part: str  # the device part the platform, or the part named, resolves to
     generation: str
+    aie_clock_mhz: float  # the AIE array clock the compiler builds the part at
+    pl_clock_mhz: float
     columns: int
     rows: int
-    column_start: int
+    column_start: int  # the placement region's first column
+    preferred_column_start: int  # where placement starts when the design fits from there
     row_start: int
     plio_width_bits: int
+    core_stream_inputs: int
+    core_stream_outputs: int
+    stream_switch_width_bits: int
+    cascade_width_bits: int
     bank_mem_bytes: int
     max_mem_in_ports: int
     max_mem_out_ports: int
+    vector_bytes: int
+    has_memtile: bool
+    bank_count: int
+    tile_mem_bytes: int
+    cascade_layout: str
+    # Words in flight between cascaded cores: the sender's output FIFO and the receiver's input FIFO; None where
+    # the architecture manual does not document them.
+    cascade_words_in_flight: Optional[int]
+    aie_compiler_target: str
+    # The PL on-chip pools data movers stage in, where the catalog gives them; system planning picks the one
+    # PLMemory selects.
+    uram: Optional[RamPool]
+    bram: Optional[RamPool]
     dialect: str
     vector_bytes: int = 64
     # Memtile DMA-channel budget, distinct from the stream-port caps above. A memtile has
@@ -118,47 +119,66 @@ class DeviceSpec:
 
     @classmethod
     def from_config(cls, platform: str, cfg: Dict[str, Any]) -> 'DeviceSpec':
-        def _require_int(source: Dict[str, Any], key: str) -> int:
+        def require(source: Dict[str, Any], key: str) -> Any:
             if key not in source:
-                raise KeyError(f'AIEConfig missing "{key}".')
-            return int(source[key])
+                raise KeyError(f'Device {platform!r} is missing "{key}".')
+            return source[key]
 
-        def _require_bank_mem_bytes(source: Dict[str, Any]) -> int:
-            if 'BankMemBytes' not in source:
-                raise KeyError('AIEConfig Memory missing "BankMemBytes".')
-            return int(source['BankMemBytes'])
+        compiler_target = str(require(cfg, 'AIECompilerTarget')).lower()
+        if compiler_target not in ('part', 'platform'):
+            raise ValueError(f'Unsupported AIECompilerTarget {compiler_target!r}; expected "part" or "platform".')
+        generation = str(require(cfg, 'Generation'))
+        if generation not in ('AIE', 'AIE-ML', 'AIE-MLV2'):
+            raise ValueError(f'Unknown AIE generation {generation!r}; expected "AIE", "AIE-ML" or "AIE-MLV2".')
+        fifos = [key in cfg for key in ('CascadeOutputFifoDepth', 'CascadeInputFifoDepth')]
+        if any(fifos) and not all(fifos):
+            raise KeyError(f'Device {platform!r} gives one cascade FIFO depth without the other.')
 
-        uram = cfg.get('UltraRAM', {}) or {}
-        bram = cfg.get('BlockRAM', {}) or {}
+        def pool(key: str) -> Optional[RamPool]:
+            if key not in cfg:
+                return None
+            entry = cfg[key]
+            return RamPool(*(int(require(entry, name)) for name in ('Blocks', 'Depth', 'WidthBits')))
 
         return cls(
             platform=platform,
-            generation=str(cfg['Generation']),
-            columns=_require_int(cfg, 'Columns'),
-            rows=_require_int(cfg, 'Rows'),
-            column_start=_require_int(cfg, 'ColumnStart'),
-            row_start=_require_int(cfg, 'RowStart'),
-            plio_width_bits=_require_int(cfg, 'PLIOWidthBits'),
-            bank_mem_bytes=_require_bank_mem_bytes(cfg['Memory']),
-            max_mem_in_ports=_require_int(cfg, 'MaxMemTileInPorts'),
-            max_mem_out_ports=_require_int(cfg, 'MaxMemTileOutPorts'),
-            dialect=detect_dialect(str(cfg['Generation'])),
-            vector_bytes=int(cfg.get('VectorBytes', 64)),
+            part=str(require(cfg, 'Part')),
+            generation=generation,
+            aie_clock_mhz=float(require(cfg, 'AIEClockFreqMHz')),
+            pl_clock_mhz=float(require(cfg, 'PLClockFreqMHz')),
+            columns=int(require(cfg, 'Columns')),
+            rows=int(require(cfg, 'Rows')),
+            # A user's ColumnStart bounds the region. Otherwise it spans every column but 0 -- a kernel keeps
+            # buffers in its west neighbour -- and placement prefers to start at the first shim column with a PL
+            # interface, where the PLIOs sit next to the kernels.
+            column_start=int(cfg.get('ColumnStart', 1)),
+            preferred_column_start=int(cfg['ColumnStart'] if 'ColumnStart' in cfg else require(cfg, 'PLColumnStart')),
+            row_start=int(require(cfg, 'RowStart')),
+            plio_width_bits=int(require(cfg, 'PLIOWidthBits')),
+            core_stream_inputs=int(require(cfg, 'CoreStreamInputs')),
+            core_stream_outputs=int(require(cfg, 'CoreStreamOutputs')),
+            stream_switch_width_bits=int(require(cfg, 'StreamSwitchWidthBits')),
+            cascade_width_bits=int(require(cfg, 'CascadeWidthBits')),
+            bank_mem_bytes=int(require(require(cfg, 'Memory'), 'BankMemBytes')),
             max_mem_mm2s_channels=int(cfg.get('MaxMemTileMM2SChannels', 6)),
             max_mem_s2mm_channels=int(cfg.get('MaxMemTileS2MMChannels', 6)),
             shared_buffer_num_buffers=int(cfg.get('SharedBufferNumBuffers', 2)),
             attention_vertical_keepout=bool(cfg.get('AttentionVerticalKeepout', True)),
             dense_vertical_keepout=bool(cfg.get('DenseVerticalKeepout', True)),
             part=str(cfg.get('Part', '') or ''),
-            uram_total_bytes=int(uram.get('TotalBytes', 0)),
-            uram_block_bytes=int(uram.get('BlockBytes', 0)),
-            uram_blocks=int(uram.get('Blocks', 0)),
-            bram_block_bytes=int(bram.get('BlockBytes', 0)),
-            bram_blocks=int(bram.get('Blocks', 0)),
-            uram_depth=int(uram.get('Depth', 4096)),
-            uram_width_bits=int(uram.get('WidthBits', 72)),
-            bram_depth=int(bram.get('Depth', 512)),
-            bram_width_bits=int(bram.get('WidthBits', 72)),
+            max_mem_in_ports=int(require(cfg, 'MaxMemTileInPorts')),
+            max_mem_out_ports=int(require(cfg, 'MaxMemTileOutPorts')),
+            vector_bytes=int(require(cfg, 'VectorBytes')),
+            has_memtile=bool(require(cfg, 'HasMemTile')),
+            bank_count=int(require(cfg, 'BankCount')),
+            tile_mem_bytes=int(require(cfg, 'TileMemBytes')),
+            cascade_layout=str(require(cfg, 'CascadeLayout')),
+            cascade_words_in_flight=(
+                int(cfg['CascadeOutputFifoDepth']) + int(cfg['CascadeInputFifoDepth']) if all(fifos) else None
+            ),
+            aie_compiler_target=compiler_target,
+            uram=pool('UltraRAM'),
+            bram=pool('BlockRAM'),
         )
 
 
@@ -172,28 +192,38 @@ class ProjectConfig:
     custom_sources: Dict[str, str]
 
 
-def detect_dialect(generation: str) -> str:
-    norm = (generation or '').upper()
-    if any(token in norm for token in ('AIE-ML', 'AIE-MLV2', 'XDNA', 'AIE2')):
-        return 'AIE2'
-    return 'AIE'
-
-
 @dataclass
 class AIEBackendContext:
-    """Container carrying IR graph, device spec, traits and policies."""
+    """Container carrying IR graph, device spec and policies."""
 
     device: DeviceSpec
     policies: BackendPolicies
     project_config: ProjectConfig
     aie_config: Dict[str, Any] = field(default_factory=dict)
-    traits: TraitRegistry = field(default_factory=TraitRegistry)
     ir: AIEPipelineIR = field(default_factory=AIEPipelineIR)
     # The source frontend model (hls4ml ModelGraph). 
     source_model: Any = None
+    emitted: Optional[str] = None  # configuration_fingerprint() of the project last written
+
+    def configuration_fingerprint(self) -> str:
+        """A hash of what a project is generated from: the device, the AIE configuration, every node's directives
+        and the design search's choice. Not of the whole project: the model's graph is fixed at conversion."""
+        return hashlib.sha256(
+            json.dumps(
+                {
+                    'device': [self.device.platform, self.device.part],
+                    'aie_config': self.aie_config,
+                    'directives': {node.name: node.directives for node in self.ir.logical},
+                    'optimizer': self.ir.optimizer,
+                },
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest()
 
     def reset_ir(self) -> None:
         self.ir.reset()
+        self.emitted = None
 
 
 def ensure_backend_context(model, factory: Callable[[], AIEBackendContext]) -> AIEBackendContext:

@@ -5,6 +5,7 @@
 #include <adf.h>
 #include <vector>
 #include "dense_bias_relu.h"
+#include "dense_bias_relu_stream.h"
 #include "parameters.h"
 
 using namespace adf;
@@ -23,7 +24,13 @@ public:
   static constexpr int K  = ConfigT::K;
   static constexpr int N  = ConfigT::N;
 
-  input_port  in1[CAS_LENGTH];
+  // 'inner' multicasts one LHS slice per column to every chain; 'outer' gives each
+  // (chain, column) tile its own row slice, so the port array is per-tile.
+  static constexpr bool PARALLELISM_CONTRACT_OUTER = ConfigT::PARALLELISM_CONTRACT_OUTER;
+  static constexpr unsigned LHS_PORTS = PARALLELISM_CONTRACT_OUTER ? CAS_NUM * CAS_LENGTH : CAS_LENGTH;
+  static constexpr bool STREAM_IO = ConfigT::STREAM_IO;
+
+  input_port  in1[LHS_PORTS];
   adf::port<adf::direction::in> wts[CAS_NUM * CAS_LENGTH];
   adf::port<adf::direction::in> bias[CAS_NUM];
   output_port out1[CAS_NUM];
@@ -33,30 +40,46 @@ void place_graph(int COL_START, int ROW_START)
 {
   for (int idx = 0; idx < CAS_NUM * CAS_LENGTH; ++idx)
   {
-    const int tileRow = ROW_START + (idx / CAS_LENGTH);
-    const int tileCol = COL_START + (idx % CAS_LENGTH);
-    const bool is_last = (idx % CAS_LENGTH) == (CAS_LENGTH - 1);
+    const int pos = idx % CAS_LENGTH;
+    const int chain = idx / CAS_LENGTH;
+    const bool is_last = pos == CAS_LENGTH - 1;
+    const bool reverse = ConfigT::ALTERNATING_HORIZONTAL && ((ROW_START + chain) % 2 != 0);
+    const int tileCol = COL_START + (reverse ? CAS_LENGTH - 1 - pos : pos);
+    const int tileRow = ROW_START + chain;
 
     adf::location<adf::kernel>(kk[idx]) = adf::tile(tileCol, tileRow);
 
-    adf::location<adf::buffer>(kk[idx].in[0]) = {
-      adf::bank(tileCol - 1, tileRow, 0),
-      adf::bank(tileCol - 1, tileRow, 3)
-    };
+    if constexpr (!STREAM_IO) {
+      const auto inputLocation = ConfigT::IN1_BUFFER_LOCATIONS[idx];
+      if (inputLocation.bank_count == 1) {
+        adf::location<adf::buffer>(kk[idx].in[0]) = adf::bank(
+          COL_START + inputLocation.col, ROW_START + inputLocation.row, inputLocation.bank0);
+      } else {
+        adf::location<adf::buffer>(kk[idx].in[0]) = {
+          adf::bank(COL_START + inputLocation.col, ROW_START + inputLocation.row, inputLocation.bank0),
+          adf::bank(COL_START + inputLocation.col, ROW_START + inputLocation.row, inputLocation.bank1)
+        };
+      }
+    }
 
     adf::location<adf::stack>(kk[idx]) = adf::bank(tileCol, tileRow, 1);
     adf::location<adf::buffer>(kk[idx].in[1]) = adf::bank(tileCol, tileRow, 2);
+    if (pos == 0) {  // the chain's first kernel seeds its accumulators with the bias
+      adf::location<adf::buffer>(kk[idx].in[2]) = adf::bank(tileCol, tileRow, 1);
+    }
 
     if (is_last) {
-      adf::location<adf::buffer>(kk[idx].out[0]) = {
-        adf::bank(tileCol, tileRow, 0),
-        adf::bank(tileCol, tileRow, 3)
-      };
-
-      if constexpr (CAS_LENGTH == 1) {
-        adf::location<adf::buffer>(kk[idx].in[2]) = adf::bank(tileCol, tileRow, 1);
-      } else {
-        adf::location<adf::buffer>(kk[idx].in[3]) = adf::bank(tileCol, tileRow, 1);
+      if constexpr (!STREAM_IO) {
+        const auto outputLocation = ConfigT::OUT1_BUFFER_LOCATIONS[idx / CAS_LENGTH];
+        if (outputLocation.bank_count == 1) {
+          adf::location<adf::buffer>(kk[idx].out[0]) = adf::bank(
+            COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank0);
+        } else {
+          adf::location<adf::buffer>(kk[idx].out[0]) = {
+            adf::bank(COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank0),
+            adf::bank(COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank1)
+          };
+        }
       }
     }
   }
@@ -67,7 +90,20 @@ void place_graph(int COL_START, int ROW_START)
 
     for (int chain = 0; chain < CAS_NUM; ++chain) {
         if constexpr (CAS_LENGTH == 1) {
-            kk[chain * CAS_LENGTH + 0] = kernel::create_object<dense_single<ConfigT>>();
+            if constexpr (STREAM_IO) {
+                kk[chain * CAS_LENGTH + 0] = kernel::create_object<dense_single_stream<ConfigT>>();
+            } else {
+                kk[chain * CAS_LENGTH + 0] = kernel::create_object<dense_single<ConfigT>>();
+            }
+        }
+        else if constexpr (STREAM_IO) {
+            kk[chain * CAS_LENGTH + 0] = kernel::create_object<dense_first_stream<ConfigT>>();
+            if constexpr (CAS_LENGTH > 2) {
+                for (int c = 1; c < CAS_LENGTH - 1; ++c) {
+                    kk[chain * CAS_LENGTH + c] = kernel::create_object<dense_middle_stream<ConfigT>>();
+                }
+            }
+            kk[chain * CAS_LENGTH + (CAS_LENGTH - 1)] = kernel::create_object<dense_last_stream<ConfigT>>();
         }
         else {
             kk[chain * CAS_LENGTH + 0] = kernel::create_object<dense_first<ConfigT>>();
@@ -83,18 +119,13 @@ void place_graph(int COL_START, int ROW_START)
     for (int idx = 0; idx < CAS_LENGTH * CAS_NUM; ++idx) {
         int col = idx % CAS_LENGTH;
         int row = idx / CAS_LENGTH;
-        source(kk[idx])        = "dense_bias_relu.cpp";
+        source(kk[idx])        = STREAM_IO ? "dense_bias_relu_stream.cpp" : "dense_bias_relu.cpp";
         runtime<ratio>(kk[idx]) = 1.0;
         single_buffer(kk[idx].in[1]);
         connect<parameter>(wts[idx], async(kk[idx].in[1]));
-        if (col == CAS_LENGTH - 1){
-          if (col == 0){ // match the bias argument for kernel dense_first/dense_last
-            connect<parameter>(bias[row], async(kk[idx].in[2]));
-            single_buffer(kk[idx].in[2]);
-           } else {
-            connect<parameter>(bias[row], async(kk[idx].in[3]));
-            single_buffer(kk[idx].in[3]);
-           }
+        if (col == 0) {
+          connect<parameter>(bias[row], async(kk[idx].in[2]));
+          single_buffer(kk[idx].in[2]);
         }
 
     }
@@ -102,15 +133,19 @@ void place_graph(int COL_START, int ROW_START)
     for (unsigned col = 0; col < CAS_LENGTH; ++col) {
       for (unsigned ch = 0; ch < CAS_NUM; ++ch) {
         int idx = ch*CAS_LENGTH + col;
-        connect<>( in1[col], kk[idx].in[0] );
-        dimensions( kk[idx].in[0] ) = { padded_independent_extent * IN_FEAT_SLICE };
+        connect<>( in1[PARALLELISM_CONTRACT_OUTER ? idx : col], kk[idx].in[0] );
+        if constexpr (!STREAM_IO) {
+          dimensions( kk[idx].in[0] ) = { padded_independent_extent * IN_FEAT_SLICE };
+        }
       }
     }
 
     for (int chain = 0; chain < CAS_NUM; ++chain) {
         const int last_idx = chain * CAS_LENGTH + (CAS_LENGTH - 1);
         connect<>( kk[last_idx].out[0], out1[chain] );
-        dimensions( kk[last_idx].out[0] ) = { padded_independent_extent * OUT_FEAT_SLICE };
+        if constexpr (!STREAM_IO) {
+          dimensions( kk[last_idx].out[0] ) = { padded_independent_extent * OUT_FEAT_SLICE };
+        }
     }
 
     if constexpr (CAS_LENGTH > 1) {

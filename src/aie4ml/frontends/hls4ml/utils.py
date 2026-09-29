@@ -12,6 +12,7 @@ from hls4ml.model.types import PrecisionType
 
 from ...aie_types import QuantIntent, RoundingMode, SaturationMode
 from ...ir import LogicalIR, TensorVar
+from ..common import normalize_directives
 
 
 def _to_quant_intent(precision: PrecisionType) -> QuantIntent:
@@ -68,87 +69,39 @@ def _get_post_activation_precision(layer, model) -> Optional[QuantIntent]:
 
 
 def extract_layer_directives(layer, model) -> Dict[str, Any]:
-    """Extract normalized compiler directives from the hls4ml config for one layer."""
-    directives: Dict[str, Any] = {}
+    """Compiler directives for one layer from the hls4ml config; flat keys win over the nested dicts.
+
+    Everything is validated by normalize_directives, which refuses unknown keys. Besides
+    upstream's set this collects the fork's keys:
+      * hccs / approximation -- integer (HCCS) softmax, e.g.
+            cfg['LayerName'][name] = {'approximation': 'hccs', 'hccs': {'B': .., 'S': .., 'Dmax': ..}}
+      * run_on -- 'aie' (default) or 'pl' (offload the layer to the FPGA fabric).
+      * cols_valid -- softmax logical key count. The kernel reduces in vec_size (32) lanes,
+            so the key axis is padded to a multiple of 32 and lanes [cols_valid, cols) are
+            masked out of the max and the sum (e.g. 197 keys padded to 224).
+      * staging_contract -- elementwise override ('outer' = ports partition the token axis,
+            'inner' = the feature axis). Used to pin the residual Add to the token axis so the
+            MLP row decomposition can slice its output on rows.
+      * parallel_factor -- target cas_num * cas_length for the matmul resolver (nested under
+            'parallelism' or flat).
+    """
     cfg = model.config.get_layer_config_value
-
-    placement_cfg = cfg(layer, 'placement', {})
-    if isinstance(placement_cfg, dict):
-        placement: Dict[str, int] = {}
-        if 'col' in placement_cfg:
-            placement['col'] = int(placement_cfg['col'])
-        if 'row' in placement_cfg:
-            placement['row'] = int(placement_cfg['row'])
-        if placement:
-            directives['placement'] = placement
-
-    tiling: Dict[str, int] = {}
-    tiling_cfg = cfg(layer, 'microtiling', {})
-    for key in ('microtile_m', 'microtile_k', 'microtile_n'):
-        flat = cfg(layer, key)
-        if flat is not None:
-            tiling[key] = int(flat)
-        elif key in tiling_cfg:
-            tiling[key] = int(tiling_cfg[key])
-    if tiling:
-        directives['microtiling'] = tiling
-
-    parallelism: Dict[str, Any] = {}
-    parallel_cfg = cfg(layer, 'parallelism', {})
-    for key in ('cas_num', 'cas_length'):
-        flat = cfg(layer, key)
-        if flat is not None:
-            parallelism[key] = int(flat)
-        elif key in parallel_cfg:
-            parallelism[key] = int(parallel_cfg[key])
-    if 'parallel_factor' in parallel_cfg:
-        parallelism['parallel_factor'] = int(parallel_cfg['parallel_factor'])
-    if parallelism:
-        directives['parallelism'] = parallelism
-
-    io_route_cfg = cfg(layer, 'io_route', {})
-    if io_route_cfg:
-        directives['io_route'] = io_route_cfg
-
-    hccs_cfg = cfg(layer, 'hccs', {})
-    if hccs_cfg:
-        if not isinstance(hccs_cfg, dict):
-            raise TypeError(f'{layer.name}: hccs override must be a dict.')
-        directives['hccs'] = dict(hccs_cfg)
-
-    # Execution domain for this layer: 'aie' (default, on the AIE array) or 'pl' (offloaded to
-    # the FPGA fabric
-    run_on = str(cfg(layer, 'run_on', 'aie')).lower()
-    if run_on not in ('aie', 'pl'):
-        raise ValueError(f"{layer.name}: run_on must be 'aie' or 'pl', got {run_on!r}.")
-    if run_on == 'pl':
-        directives['run_on'] = 'pl'
-
-    # Integer Softmax approximation (HCCS) knobs. Mirrors the ONNX frontend so a
-    # keras/hls4ml model can configure Softmax via
-    #   cfg['LayerName'][name] = {'approximation': 'hccs', 'hccs': {'B':.., 'S':.., 'Dmax':..}}
-    approximation_cfg = cfg(layer, 'approximation', None)
-    if approximation_cfg is not None:
-        directives['approximation'] = str(approximation_cfg)
-
-    # Softmax key-axis padding. The kernel reduces in vec_size (32) lanes, so the key
-    # axis is padded up to a multiple of 32; cols_valid is the logical key count and
-    # the kernel masks lanes [cols_valid, cols) out of the max and the sum. Needed to
-    # run a sequence length that is not a multiple of 32 (e.g. 197 padded to 224).
-    cols_valid_cfg = cfg(layer, 'cols_valid', None)
-    if cols_valid_cfg is not None:
-        directives['cols_valid'] = int(cols_valid_cfg)
-
-    # Elementwise staging-contract override ('outer' = ports partition the token axis,
-    # 'inner' = ports partition the feature axis). By default an op inherits its LHS
-    # producer's contract; forcing it re-stages the mismatched inputs through a memtile.
-    # Used to pin the residual Add to the token axis so the MLP row decomposition can
-    # slice its output on rows.
-    staging_contract_cfg = cfg(layer, 'staging_contract', None)
-    if staging_contract_cfg is not None:
-        directives['staging_contract'] = str(staging_contract_cfg)
-
-    return directives
+    raw: Dict[str, Any] = {}
+    for key in (
+        'placement', 'microtiling', 'parallelism', 'io_route', 'layout', 'ports',
+        'hccs', 'approximation', 'run_on', 'cols_valid', 'staging_contract',
+    ):
+        value = cfg(layer, key)
+        if value is not None:
+            raw[key] = value
+    for section, keys in (
+        ('microtiling', ('microtile_m', 'microtile_k', 'microtile_n')),
+        ('parallelism', ('cas_num', 'cas_length', 'contract', 'parallel_factor')),
+    ):
+        flat = {key: cfg(layer, key) for key in keys if cfg(layer, key) is not None}
+        if flat:
+            raw[section] = {**dict(raw.get(section) or {}), **flat}
+    return normalize_directives(layer.name, raw)
 
 
 # TODO: _create_weight_tensors works around hls4ml's ReplaceMultidimensionalDenseWithConv,
@@ -157,7 +110,7 @@ def extract_layer_directives(layer, model) -> Dict[str, Any]:
 
 
 def _create_weight_tensors(layer, graph: LogicalIR):
-    """Create weight and bias TensorVars for Dense/Conv1D layers and register them in the graph.
+    """Create weight and bias TensorVars for a weighted layer and register them in the graph.
 
     Returns (weight_tv, bias_tv); bias_tv is None if the layer has no bias.
     """
@@ -191,9 +144,11 @@ def _create_weight_tensors(layer, graph: LogicalIR):
     )
     graph.add_tensor(weight_tv)
 
+    if layer.get_attr('bias_data') is None:
+        return weight_tv, None
     bias_var = layer.weights.get('bias')
     if bias_var is None or bias_var.data is None:
-        return weight_tv, None
+        raise RuntimeError(f'Layer {layer.name}: has bias data but no bias weight.')
 
     bias_precision = getattr(bias_var.type, 'precision', None)
     if bias_precision is None:

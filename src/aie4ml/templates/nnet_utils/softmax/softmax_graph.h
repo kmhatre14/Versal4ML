@@ -24,31 +24,52 @@ public:
     void place_graph(int COL_START, int ROW_START)
     {
         for (int row = 0; row < CAS_NUM; ++row) {
-            const int tileRow = ROW_START + row;
+            const auto inputLocation = ConfigT::IN1_BUFFER_LOCATIONS[row];
+            const auto outputLocation = ConfigT::OUT1_BUFFER_LOCATIONS[row];
             const int tileCol = COL_START;
+            const int tileRow = ROW_START + row;
 
             adf::location<adf::kernel>(kk[row]) = adf::tile(tileCol, tileRow);
 
-            adf::location<adf::buffer>(kk[row].in[0]) = {
-                adf::bank(tileCol - 1, tileRow, 0),
-                adf::bank(tileCol - 1, tileRow, 3)
-            };
-            adf::location<adf::stack>(kk[row]) = adf::bank(tileCol - 1, tileRow, 1);
+            if (inputLocation.bank_count == 1) {
+                adf::location<adf::buffer>(kk[row].in[0]) = adf::bank(
+                    COL_START + inputLocation.col, ROW_START + inputLocation.row, inputLocation.bank0);
+            } else {
+                adf::location<adf::buffer>(kk[row].in[0]) = {
+                    adf::bank(COL_START + inputLocation.col, ROW_START + inputLocation.row, inputLocation.bank0),
+                    adf::bank(COL_START + inputLocation.col, ROW_START + inputLocation.row, inputLocation.bank1)
+                };
+            }
+            adf::location<adf::stack>(kk[row]) = adf::bank(tileCol, tileRow, 1);
 
-            adf::location<adf::buffer>(kk[row].out[0]) = {
-                adf::bank(tileCol, tileRow, 0),
-                adf::bank(tileCol, tileRow, 3)
-            };
+            if (outputLocation.bank_count == 1) {
+                adf::location<adf::buffer>(kk[row].out[0]) = adf::bank(
+                    COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank0);
+            } else {
+                adf::location<adf::buffer>(kk[row].out[0]) = {
+                    adf::bank(COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank0),
+                    adf::bank(COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank1)
+                };
+            }
         }
     }
 
     softmax_hccs_graph()
     {
         for (int i = 0; i < CAS_NUM; ++i) {
-            kk[i] = kernel::create_object<softmax_i8<ConfigT>>(
-                ConfigT::B[i],
-                ConfigT::S[i],
-                ConfigT::Dmax[i]);
+            if constexpr (ConfigT::APPROX_EXP) {
+                if constexpr (ConfigT::LAYOUT_TILED) {
+                    kk[i] = kernel::create_object<softmax_exp_i8_tiled<ConfigT>>();
+                } else {
+                    kk[i] = kernel::create_object<softmax_exp_i8<ConfigT>>();
+                }
+            } else if constexpr (ConfigT::LAYOUT_TILED) {
+                kk[i] = kernel::create_object<softmax_i8_tiled<ConfigT>>(
+                    ConfigT::B[i], ConfigT::S[i], ConfigT::Dmax[i]);
+            } else {
+                kk[i] = kernel::create_object<softmax_i8<ConfigT>>(
+                    ConfigT::B[i], ConfigT::S[i], ConfigT::Dmax[i]);
+            }
             source(kk[i])         = "softmax.cpp";
             runtime<ratio>(kk[i]) = 1.0;
 

@@ -11,7 +11,7 @@ from typing import Any, Dict
 import numpy as np
 from hls4ml.model.optimizer.optimizer import ModelOptimizerPass
 
-from ...device_catalog import load_device_catalog
+from ...device_catalog import resolve_device
 from ...ir import (
     BackendPolicies,
     LogicalIR,
@@ -20,9 +20,9 @@ from ...ir import (
     ensure_backend_context,
     set_input_roles,
 )
-from ...ir.context import AIEBackendContext, DeviceSpec, ProjectConfig
+from ...ir.context import AIEBackendContext, ProjectConfig
+from ...ir.graph import VIEW_FLATTEN_2D
 from ...passes.utils import is_pointwise_dense
-from ..common import register_default_traits
 from .utils import _create_weight_tensors, _get_post_activation_precision, _precision_of, extract_layer_directives
 
 
@@ -53,7 +53,7 @@ class LowerToAieIr(ModelOptimizerPass):
             graph.add_tensor(
                 TensorVar(
                     name=input_var.name,
-                    shape=_canon(input_var.shape),
+                    shape=_canon(input_var.shape),  # the batch axis every other tensor carries
                     precision=_precision_of(input_var),
                 )
             )
@@ -126,20 +126,26 @@ class LowerToAieIr(ModelOptimizerPass):
         created_nodes = set()
 
         for layer in layers:
+            if layer.class_name.lower() == 'input':
+                continue
             if layer.name in bypassed_reshapes:
                 continue  # no-op reshape -- never becomes an AIE node (its tensor is aliased)
             node = OpNode(
                 name=f'{layer.name}_aie',
                 op_type=self._map_op_type(layer),
-                dialect=ctx.device.dialect,
             )
-            if layer.class_name.lower() == 'input':
-                node.is_placeholder = True
             self._collect_metadata(layer, node)
             node.directives.update(extract_layer_directives(layer, model))
 
-            if node.op_type == 'dense':
+            if node.op_type in ('dense', 'conv2d'):
                 weight_tv, bias_tv = _create_weight_tensors(layer, graph)
+                if layer.class_name == 'DepthwiseConv2D':
+                    # Keras keeps a depthwise filter per input channel, [kh, kw, Cin, multiplier];
+                    # the canonical form is one group per channel, [kh, kw, Cin/groups, Cout].
+                    data = np.asarray(weight_tv.data)
+                    kh, kw, channels, multiplier = data.shape
+                    weight_tv.data = data.reshape(kh, kw, 1, channels * multiplier)
+                    weight_tv.shape = (kh, kw, 1, channels * multiplier)
                 param_tensors[layer.name] = (weight_tv, bias_tv)
 
             if node.op_type == 'layer_norm':
@@ -175,8 +181,6 @@ class LowerToAieIr(ModelOptimizerPass):
             if layer.name not in created_nodes:
                 continue
             node = node_map[layer.name]
-            if layer.class_name.lower() == 'input':
-                continue
 
             for src in layer.inputs:
                 var = input_var if src == 'input' else model.output_vars[src]
@@ -186,11 +190,12 @@ class LowerToAieIr(ModelOptimizerPass):
 
             if layer.name in param_tensors:
                 weight_tv, bias_tv = param_tensors[layer.name]
-                node.inputs.append(weight_tv)
-                if bias_tv is not None:
-                    node.inputs.append(bias_tv)
+                for param_tv in (weight_tv, bias_tv):
+                    if param_tv is not None:
+                        node.inputs.append(param_tv)
+                        param_tv.consumers.append(node)
 
-            role_names = list(node.metadata.get('input_roles') or [])
+            role_names = node.metadata.pop('input_roles', None)
             if role_names:
                 set_input_roles(node, node.inputs, role_names)
 
@@ -202,6 +207,11 @@ class LowerToAieIr(ModelOptimizerPass):
             dump_logical_ir(ctx, tag='lower_to_aie_ir')
 
         return True
+
+    @staticmethod
+    def _input_rank(layer) -> int:
+        """Rank of this layer's input tensor, batch axis included."""
+        return len(layer.get_input_variable().shape) + 1
 
     def _collect_metadata(self, layer, node) -> None:
         meta: Dict[str, Any] = {}
@@ -217,8 +227,38 @@ class LowerToAieIr(ModelOptimizerPass):
                 raise ValueError(f'{layer.name}: missing n_in/n_out for {layer.class_name}.')
             meta['n_in'] = int(n_in)
             meta['n_out'] = int(n_out)
-            meta['use_bias'] = layer.get_attr('bias_data') is not None
-            meta['input_roles'] = ['lhs', 'rhs'] + (['bias'] if meta['use_bias'] else [])
+            has_bias = layer.get_attr('bias_data') is not None
+            meta['input_roles'] = ['lhs', 'rhs'] + (['bias'] if has_bias else [])
+
+        if node.op_type == 'conv2d':
+            # hls4ml is channels-last and stores its weights as [kh, kw, Cin/groups, Cout], which
+            # is the canonical conv2d contract; only the attribute names differ.
+            meta.update(
+                kernel_shape=(int(layer.get_attr('filt_height')), int(layer.get_attr('filt_width'))),
+                strides=(int(layer.get_attr('stride_height', 1)), int(layer.get_attr('stride_width', 1))),
+                dilations=(int(layer.get_attr('dilation_height', 1)), int(layer.get_attr('dilation_width', 1))),
+                pads=tuple(int(layer.get_attr(f'pad_{side}', 0)) for side in ('top', 'left', 'bottom', 'right')),
+                groups=int(layer.get_attr('n_chan')) if layer.class_name == 'DepthwiseConv2D' else 1,
+            )
+            meta['input_roles'] = ['lhs', 'rhs'] + (['bias'] if layer.get_attr('bias_data') is not None else [])
+
+        if node.op_type == 'pool2d':
+            # The canonical pool2d the ONNX MaxPool lowers to; hls4ml gives Keras 'same' pads explicitly.
+            meta.update(
+                kind=str(layer.get_attr('pool_op')).lower(),
+                kernel_shape=(int(layer.get_attr('pool_height')), int(layer.get_attr('pool_width'))),
+                strides=(int(layer.get_attr('stride_height')), int(layer.get_attr('stride_width'))),
+                dilations=(1, 1),
+                pads=tuple(int(layer.get_attr(f'pad_{side}', 0)) for side in ('top', 'left', 'bottom', 'right')),
+            )
+            meta['input_roles'] = ['lhs']
+
+        if node.op_type == 'reshape':
+            # hls4ml tensors are already in canonical order, so the flattened row ravels the axes
+            # exactly as they are stored.
+            meta['input_roles'] = ['lhs']
+            meta['view'] = VIEW_FLATTEN_2D
+            meta['axis_order'] = tuple(range(self._input_rank(layer)))
 
         if layer.class_name == 'ApplyAlpha':
             scale = layer.get_attr('scale_data')
@@ -374,14 +414,7 @@ class LowerToAieIr(ModelOptimizerPass):
         aie_cfg = config.get_config_value('AIEConfig', {}) or {}
         part_name = aie_cfg.get('Part') or config.get_config_value('Part') or aie_cfg.get('Device') or 'unknown_part'
 
-        catalog = load_device_catalog()
-        device_entry = catalog.get(part_name, {}) or catalog.get(part_name.lower(), {})
-        merged = dict(device_entry)
-        merged.update(aie_cfg)
-        if 'Generation' not in merged:
-            merged['Generation'] = device_entry.get('Generation', '')
-
-        device = DeviceSpec.from_config(part_name, merged)
+        device, _ = resolve_device(part_name, aie_cfg)
         policies = BackendPolicies(
             fusion=config.get_config_value('AIEFusionPolicy', {}) or {},
             decomposition=config.get_config_value('AIEDecompositionPolicy', {}) or {},
@@ -398,9 +431,7 @@ class LowerToAieIr(ModelOptimizerPass):
             stamp=config.get_config_value('Stamp'),
             custom_sources=dict(config.backend.get_custom_source()),
         )
-        ctx = AIEBackendContext(device=device, policies=policies, project_config=project_config, aie_config=aie_cfg)
-        register_default_traits(ctx)
-        return ctx
+        return AIEBackendContext(device=device, policies=policies, project_config=project_config, aie_config=aie_cfg)
 
     def _map_op_type(self, layer) -> str:
         if layer.class_name in ('Dense',) or is_pointwise_dense(layer):
@@ -410,6 +441,22 @@ class LowerToAieIr(ModelOptimizerPass):
         if layer.class_name == 'BatchedMatMul':
             # Decomposed into rank-2 matmul instances before resolve.
             return 'batched_matmul'
+        if layer.class_name == 'SeparableConv2D':
+            raise NotImplementedError(
+                f'{layer.name}: a separable convolution is a depthwise and a pointwise convolution; '
+                'split it in the model so each lowers to its own conv2d.'
+            )
+        if layer.class_name in ('Conv2D', 'DepthwiseConv2D', 'Conv2DBatchnorm'):  # hls4ml folds the batchnorm
+            return 'conv2d'
+        if layer.class_name == 'BatchNormalization':
+            raise NotImplementedError(
+                f'{layer.name}: a batch normalization hls4ml did not fold into the layer before it; '
+                'fold it in the model, e.g. with QKeras QConv2DBatchnorm.'
+            )
+        if layer.class_name == 'Pooling2D':
+            return 'pool2d'
+        if layer.class_name in ('Reshape', 'Flatten'):
+            return 'reshape'
         if layer.class_name == 'Transpose':
             return 'transpose'
         if layer.class_name == 'LayerNormalization':

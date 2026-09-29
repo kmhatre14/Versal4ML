@@ -3,20 +3,32 @@
 
 from __future__ import annotations
 
+from math import prod
 from dataclasses import asdict
 from typing import Any, Dict, List
 
 from ...aie_types import AIEDataType
-from ...ir import get_backend_context, input_role
+from ...ir import get_backend_context
+from ...op_impls.common_types import PORT_KIND_STREAM
+from ...op_impls.utils import STORAGE_LAYOUT_LINEAR, STORAGE_LAYOUT_MICROTILED, staging_tile_shape
 from ..base import AIEPass
+from ..shared_buffer import DMA, SHARED_MEMORY, STREAM, location_problem, pinned_locations, static_problem
 from ..utils import sanitize_identifier
 from .boundary import (
     graph_input_port_descriptor,
     graph_input_writer_port_descriptor,
+    host_offsets,
+    host_visible_input_staging,
+    require_linear_stream_staging,
     row_band_descriptor,
 )
 from .collect import TransportCollector
-from .descriptors import localize_descriptor, localized_graph_io_descriptor
+from .descriptors import (
+    boundary_access_descriptor,
+    describes_natural_order,
+    localize_descriptor,
+    localized_graph_io_descriptor,
+)
 from .model import EdgeEntry
 
 
@@ -26,7 +38,8 @@ class BuildMemoryPlan(AIEPass):
 
     def transform(self, model_or_ctx) -> bool:
         ctx = get_backend_context(model_or_ctx)
-        ctx.ir.physical.plan = _MemoryPlanMaterializer(ctx).build(list(ctx.ir.logical))
+        ctx.ir.physical.reset()
+        ctx.ir.physical.plan = _MemoryPlanMaterializer(ctx).build()
         return True
 
 
@@ -36,7 +49,9 @@ class CollectMemoryEntries(AIEPass):
 
     def transform(self, model_or_ctx) -> bool:
         ctx = get_backend_context(model_or_ctx)
-        state = _MemoryPlanMaterializer(ctx).collect(list(ctx.ir.logical))
+        ctx.ir.execution.verify()
+        ctx.ir.physical.reset()
+        state = _MemoryPlanMaterializer(ctx).collect()
         ctx.ir.physical.plan = {'_memory_plan_state': state}
         return True
 
@@ -60,30 +75,31 @@ class _MemoryPlanMaterializer:
 
         self.buffers = []
         self.direct_edges = []
+        self.io_ports = []
+        self.kernel_read_accesses = []
+        self.kernel_write_accesses = []
         self.layer_indices = {}
         self._next_graph_output_port = 0
         self._max_graph_input_port = -1
         self._buffer_seq: Dict[str, int] = {}
 
-    def build(self, nodes):
-        state = self.collect(nodes)
+    def build(self):
+        state = self.collect()
         return self.materialize(_legalize_collected_entries(self.ctx, state))
 
-    def collect(self, nodes):
-        idx = 0
-        for n in nodes:
-            if self._kernel_inst(n):
-                idx += 1
-                self.layer_indices[n.name] = idx
-
+    def collect(self):
+        self.layer_indices = {inst.name: idx for idx, inst in enumerate(self.ctx.ir.execution, start=1)}
         return {
             'layer_indices': dict(self.layer_indices),
-            'entries': TransportCollector(self.ctx).collect(nodes),
+            'entries': TransportCollector(self.ctx.ir.execution).collect(),
         }
 
     def materialize(self, state):
         self.buffers = []
         self.direct_edges = []
+        self.io_ports = []
+        self.kernel_read_accesses = []
+        self.kernel_write_accesses = []
         self.layer_indices = dict(state['layer_indices'])
         self._next_graph_output_port = 0
         self._max_graph_input_port = -1
@@ -95,6 +111,9 @@ class _MemoryPlanMaterializer:
         return {
             'buffers': self.buffers,
             'direct_edges': self.direct_edges,
+            'io_ports': self.io_ports,
+            'kernel_read_accesses': self.kernel_read_accesses,
+            'kernel_write_accesses': self.kernel_write_accesses,
             'graph_input_count': self._max_graph_input_port + 1,
             'graph_output_count': self._next_graph_output_port,
             'pl_cuts': [asdict(cut) for cut in self.ctx.ir.logical.pl_cuts],
@@ -117,15 +136,20 @@ class _MemoryPlanMaterializer:
         c_ports = [int(x) for x in entry.unit.consumer_ports]
         realization = self._route(entry)
         if realization == 'direct':
-            if (
-                entry.unit.count != 1
-                or entry.producer.node is None
-                or entry.graph_output
-                or len(entry.consumers) != 1
-                or len(p_ports) != len(c_ports)
-            ):
+            if entry.unit.count != 1:
                 raise RuntimeError(f'{entry.logical_tensor}: direct realization invariant violated.')
-            self._emit_direct(entry, p_ports, c_ports)
+            if entry.producer.node is None:
+                if entry.graph_input is None or len(entry.consumers) != 1 or len(p_ports) != len(c_ports):
+                    raise RuntimeError(f'{entry.logical_tensor}: direct graph-input invariant violated.')
+                self._emit_direct_graph_input(entry, p_ports, c_ports)
+            elif entry.graph_output:
+                if entry.consumers or c_ports:
+                    raise RuntimeError(f'{entry.logical_tensor}: direct graph-output invariant violated.')
+                self._emit_direct_graph_output(entry, p_ports)
+            elif len(entry.consumers) == 1 and len(p_ports) == len(c_ports):
+                self._emit_direct_internal(entry, p_ports, c_ports)
+            else:
+                raise RuntimeError(f'{entry.logical_tensor}: direct internal-edge invariant violated.')
             return
         if realization != 'memtile':
             raise RuntimeError(f'{entry.logical_tensor}: unsupported transport realization {realization!r}.')
@@ -145,16 +169,155 @@ class _MemoryPlanMaterializer:
     # Direct
     # ------------------------------------------------------------------
 
-    def _emit_direct(self, entry, p_ports, c_ports):
+    def _emit_direct_internal(self, entry, p_ports, c_ports):
         p = entry.producer
         c = entry.single_consumer()
+        producer, consumer = self._kernel_inst(p.node), self._kernel_inst(c.node)
+        stream = producer.ports.outputs[p.tensor].kind == PORT_KIND_STREAM
 
         for p_port, c_port in zip(p_ports, c_ports):
+            edge = {
+                'source': f'{sanitize_identifier(p.node.name)}.{p.group}[{int(p_port)}]',
+                'target': f'{sanitize_identifier(c.node.name)}.{c.group}[{int(c_port)}]',
+                'tensor': entry.logical_tensor,
+            }
+            if stream:
+                edge['realization'] = STREAM
+            else:
+                # Both ops' graphs pin their buffer ports where they list them. One buffer is shared where
+                # the two locations coincide and nothing else reads it (`shared_buffer`); counted as a DMA
+                # copy anywhere else, which is what it is wherever the locations differ.
+                written = pinned_locations(producer, p.group, p_port, *self._placed_at(producer))
+                read = pinned_locations(consumer, c.group, c_port, *self._placed_at(consumer))
+                if not written or not read:
+                    raise RuntimeError(
+                        f'{edge["source"]} -> {edge["target"]}: a buffer port without a buffer location; every '
+                        'buffer-port op lists where its graph pins them.'
+                    )
+                shared = not location_problem(written, read) and not static_problem(
+                    self.ctx, p.tensor, producer, p.group, p_port, consumer, c.group, c_port
+                )
+                edge['realization'] = SHARED_MEMORY if shared else DMA
+            self.direct_edges.append(edge)
+
+    def _emit_direct_graph_input(self, entry, graph_ports, consumer_ports):
+        consumer = entry.single_consumer()
+        consumer_id = sanitize_identifier(consumer.node.name)
+        inst = self._kernel_inst(consumer.node)
+        element = self._graph_input_dtype(entry)
+        dtype = element.to_dict()
+
+        binding = inst.ports.inputs[consumer.tensor]
+        stream = binding.kind == PORT_KIND_STREAM
+
+        for graph_port, consumer_port in zip(graph_ports, consumer_ports):
+            endpoint = f'{consumer_id}.{consumer.group}[{int(consumer_port)}]'
+            staging = graph_input_writer_port_descriptor(entry, int(graph_port))
+            descriptor = graph_input_port_descriptor(entry, int(graph_port))
+            self._localize_direct_descriptor(descriptor)
+
             self.direct_edges.append(
                 {
-                    'source': f'{sanitize_identifier(p.node.name)}.{p.group}[{int(p_port)}]',
-                    'target': f'{sanitize_identifier(c.node.name)}.{c.group}[{int(c_port)}]',
+                    'source': f'ifm[{int(graph_port)}]',
+                    'target': endpoint,
                     'tensor': entry.logical_tensor,
+                }
+            )
+            if not stream:
+                # Vitis accepts access constraints on hierarchical ports but does not apply their buffer
+                # reorder; bind them to the kernel ports. A stream port has no DMA to constrain, and
+                # neither does a transfer that already moves the buffer in its own order.
+                # A padded microtiled buffer takes only the logical rows the PLIO carries, as its output does;
+                # left to walk the whole buffer, the DMA would wait for rows the host never sends.
+                padded = int(prod(staging_tile_shape(descriptor))) != int(prod(staging['io_tiling_dimension']))
+                descriptor = boundary_access_descriptor(
+                    descriptor,
+                    element_bits=int(element.width),
+                    project_to_io_boundary=padded and descriptor.get('storage_layout') == STORAGE_LAYOUT_MICROTILED,
+                )
+                transfer = descriptor.pop('transfer_shape', None)
+                if transfer is not None:
+                    staging['tiling_dimension'] = [int(value) for value in transfer]  # the host pads to it
+                if not describes_natural_order(descriptor):
+                    self.kernel_write_accesses.extend(
+                        {'endpoint': f'{consumer_id}.{endpoint}', 'descriptor': descriptor}
+                        for endpoint in binding.endpoints[int(consumer_port)]
+                    )
+            self.io_ports.append(
+                {
+                    'direction': 'input',
+                    'port': int(graph_port),
+                    'tensor': entry.logical_tensor,
+                    'endpoint': endpoint,
+                    'descriptor': descriptor,
+                    'staging': staging,
+                    'dtype': dtype,
+                }
+            )
+            self._max_graph_input_port = max(self._max_graph_input_port, int(graph_port))
+
+    def _emit_direct_graph_output(self, entry, producer_ports):
+        producer = entry.producer
+        producer_id = sanitize_identifier(producer.node.name)
+        inst = self._kernel_inst(producer.node)
+        element = self._graph_output_dtype(entry)
+        dtype = element.to_dict()
+
+        binding = inst.ports.outputs[producer.tensor]
+        stream = binding.kind == PORT_KIND_STREAM
+
+        for producer_port in producer_ports:
+            endpoint = f'{producer_id}.{producer.group}[{int(producer_port)}]'
+            base = inst.variant.describe_output_staging(
+                producer.node, inst.config, producer.tensor, int(producer_port), None
+            )
+            staging = _host_visible_output_staging(base, stream=stream)
+            descriptor = dict(base)
+            self._localize_direct_descriptor(descriptor)
+            graph_port = self._next_graph_output_port
+            self._next_graph_output_port += 1
+
+            self.direct_edges.append(
+                {
+                    'source': endpoint,
+                    'target': f'ofm[{graph_port}]',
+                    'tensor': entry.logical_tensor,
+                }
+            )
+            if stream:
+                require_linear_stream_staging(entry.logical_tensor, descriptor)
+            else:
+                elements = int(prod(staging_tile_shape(descriptor)))
+                logical_elements = int(prod(int(value) for value in staging['io_tiling_dimension']))
+                descriptor = boundary_access_descriptor(
+                    descriptor,
+                    element_bits=int(element.width),
+                    project_to_io_boundary=logical_elements != elements,
+                )
+                # What the PLIO carries per iteration: the projected transfer (logical rows, columns
+                # rounded up to the microtile) or the whole tile; the host trims to io_tiling.
+                transfer = descriptor.pop('transfer_shape', None) or list(staging['tiling_dimension'])
+                if int(prod(transfer)) != int(prod(staging_tile_shape(descriptor))):
+                    raise RuntimeError(f'{entry.logical_tensor}: boundary DMA transfer does not match its descriptor.')
+                staging['tiling_dimension'] = [int(value) for value in transfer]
+                endpoints = binding.endpoints[int(producer_port)]
+                if len(endpoints) != 1:
+                    raise RuntimeError(
+                        f'{entry.logical_tensor}: direct graph output requires one kernel endpoint, got {endpoints}.'
+                    )
+                if not describes_natural_order(descriptor):
+                    self.kernel_read_accesses.append(
+                        {'endpoint': f'{producer_id}.{endpoints[0]}', 'descriptor': descriptor}
+                    )
+            self.io_ports.append(
+                {
+                    'direction': 'output',
+                    'port': int(graph_port),
+                    'tensor': entry.logical_tensor,
+                    'endpoint': endpoint,
+                    'descriptor': descriptor,
+                    'staging': staging,
+                    'dtype': dtype,
                 }
             )
 
@@ -245,6 +408,18 @@ class _MemoryPlanMaterializer:
                     'dtype': self._graph_input_dtype(entry).to_dict() if entry.producer.node is None else None,
                 }
             )
+            if entry.producer.node is None:
+                self.io_ports.append(
+                    {
+                        'direction': 'input',
+                        'port': int(p),
+                        'tensor': entry.logical_tensor,
+                        'endpoint': f'{name}.in[{slot}]',
+                        'descriptor': desc,
+                        'staging': buffer['writers'][-1]['staging'],
+                        'dtype': buffer['writers'][-1]['dtype'],
+                    }
+                )
 
         if entry.consumers:
             consumer = entry.single_consumer()
@@ -304,6 +479,17 @@ class _MemoryPlanMaterializer:
                         'dtype': self._graph_output_dtype(entry).to_dict(),
                     }
                 )
+                self.io_ports.append(
+                    {
+                        'direction': 'output',
+                        'port': int(graph_port),
+                        'tensor': entry.logical_tensor,
+                        'endpoint': f'{name}.out[{reader_base + slot}]',
+                        'descriptor': desc,
+                        'staging': buffer['readers'][-1]['staging'],
+                        'dtype': buffer['readers'][-1]['dtype'],
+                    }
+                )
 
         self.buffers.append(buffer)
 
@@ -316,20 +502,37 @@ class _MemoryPlanMaterializer:
         inst = self._kernel_inst(consumer.node)
         port = int(consumer.selected_ports(inst.ports.inputs[consumer.tensor].count)[0])
         base = inst.variant.describe_input_staging(consumer.node, inst.config, consumer.tensor, port, None, None)
+        return host_visible_input_staging(base, offset=[0 for _ in base['io_tiling_dimension']])
 
-        io_tile = list(base['io_tiling_dimension'])
-
+    def _row_join_tensors(self):
+        """Cut boundary tensors (both legs) whose op reduces over features -> the PL kernel needs
+        complete rows, so the cut must be delivered batch-split (row-complete)."""
         return {
-            'access': 'write',
-            'buffer_dimension': list(base['buffer_dimension']),
-            'tiling_dimension': io_tile,
-            'io_tiling_dimension': list(io_tile),
-            'io_boundary_dimension': list(base['io_boundary_dimension']),
-            'offset': [0 for _ in io_tile],
-            'slice_dimension': int(base['slice_dimension']),
-            'inner_dimension': int(base['inner_dimension']),
-            'outer_dimension': int(base['outer_dimension']),
+            t
+            for cut in self.ctx.ir.logical.pl_cuts
+            if cut.reduces_features
+            for t in (*cut.cut_out_tensors, cut.cut_in_tensor)
         }
+
+    def _needs_row_join(self, tensor_name, base, n_ports) -> bool:
+        """True only when this cut boundary must be flipped to batch-split: (1) the op reduces over
+        features, (2) the tensor is actually split across >1 port, AND (3) the current layout is a
+        FEATURE split (slice axis == inner/feature). A layout that is already batch-split is left
+        alone. If the descriptor omits the axis roles (some graph-IO descriptors do), fall back to
+        (1)+(2) -- a reduction cut still needs the join."""
+        if int(n_ports) <= 1 or tensor_name not in self._row_join_tensors():
+            return False
+        slice_dim = base.get('slice_dimension')
+        inner = base.get('inner_dimension')
+        if slice_dim is None or inner is None:
+            return True
+        return int(slice_dim) == int(inner)
+
+    @staticmethod
+    def _cut_row_join_descriptor(base, buf_dims, slot, n_ports, access) -> Dict[str, Any]:
+        """Batch-split (row-complete) access for a PL-cut boundary buffer (see row_band_descriptor).
+        Reproduces, generically, the hand edit in proj_softmax_pl_merge/src/graph_plan.h."""
+        return row_band_descriptor(base, buf_dims, slot, n_ports, access)
 
     def _row_join_tensors(self):
         """Cut boundary tensors (both legs) whose op reduces over features -> the PL kernel needs
@@ -386,10 +589,16 @@ class _MemoryPlanMaterializer:
         offset[shard_dim] -= int(unit_base_dim0)
         boundary = list(io_boundary)
         boundary[shard_dim] = min(int(buf_dims[shard_dim]), max(0, int(io_boundary[shard_dim]) - int(unit_base_dim0)))
+        inner = int(base['inner_dimension'])
+        tile = self._whole_beats(entry, io_tile, inner)
+        # The boundary is a buffer coordinate the DMA zero-fills past; it too ends on a whole word.
+        word = 32 // int(self._graph_output_dtype(entry).width)
+        boundary[inner] = min(int(buf_dims[inner]), -(-int(boundary[inner]) // word) * word)
         return {
             'access': 'read',
+            'storage_layout': STORAGE_LAYOUT_LINEAR,
             'buffer_dimension': list(buf_dims),
-            'tiling_dimension': io_tile,
+            'tiling_dimension': tile,
             'io_tiling_dimension': list(io_tile),
             'io_boundary_dimension': list(io_boundary),
             'offset': offset,
@@ -405,6 +614,10 @@ class _MemoryPlanMaterializer:
 
     def _kernel_inst(self, node):
         return self.ctx.ir.execution.get(node.name) if node else None
+
+    def _placed_at(self, inst):
+        placement = self.ctx.ir.physical.placements[inst.name]
+        return int(placement['col']), int(placement['row'])
 
     @staticmethod
     def _producer_endpoint(node, group, port):
@@ -423,7 +636,7 @@ class _MemoryPlanMaterializer:
 
     def _graph_input_role(self, entry: EdgeEntry) -> str:
         consumer = entry.single_consumer()
-        role = input_role(consumer.node, consumer.tensor)
+        role = self._kernel_inst(consumer.node).input(consumer.tensor).role
         if not role:
             raise RuntimeError(
                 f'{entry.logical_tensor}: no role assigned on consumer {consumer.node.name!r}; '
@@ -463,7 +676,22 @@ class _MemoryPlanMaterializer:
         producer = entry.producer
         inst = self._kernel_inst(producer.node)
         base = inst.variant.describe_output_staging(producer.node, inst.config, producer.tensor, port, None)
-        return _host_visible_output_staging(base)
+        staging = _host_visible_output_staging(base)
+        staging['tiling_dimension'] = self._whole_beats(
+            entry, staging['tiling_dimension'], int(base['inner_dimension'])
+        )
+        return staging
+
+    def _whole_beats(self, entry: EdgeEntry, tile: List[int], inner: int) -> List[int]:
+        """A memory tile's DMA moves whole 32-bit words and a PLIO whole beats, so a row that would end mid-word, or an
+        inference mid-beat, moves padded: the DMA zero-fills past the boundary and the host trims."""
+        width = int(self._graph_output_dtype(entry).width)
+        word, beat = 32 // width, int(self.ctx.device.plio_width_bits) // width
+        tile = [int(value) for value in tile]
+        tile[inner] = -(-tile[inner] // word) * word
+        if prod(tile) % beat:
+            tile[inner] = -(-tile[inner] // beat) * beat
+        return tile
 
     def _next_buffer_name(self, entry: EdgeEntry):
         base = sanitize_identifier(entry.producer.tensor)
@@ -477,6 +705,12 @@ class _MemoryPlanMaterializer:
 
         stem = f'buffer_{base}{suffix}'
         return stem if idx == 1 else f'{stem}_{idx}'
+
+    @staticmethod
+    def _localize_direct_descriptor(descriptor: Dict[str, Any]) -> None:
+        dimensions = staging_tile_shape(descriptor)
+        offset = tuple(int(value) for value in descriptor['offset'])
+        localize_descriptor(descriptor, offset, dimensions)
 
 
 def _assert_descriptor_fits(desc: Dict[str, Any], buf_dims: List[int], who: str, tensor: str) -> None:
@@ -522,44 +756,21 @@ def _legalize_collected_entries(ctx, state):
     return ctx.ir.physical.plan['_memory_plan_state']
 
 
-def _host_visible_output_staging(base: Dict[str, Any]) -> Dict[str, Any]:
+def _host_visible_output_staging(base: Dict[str, Any], *, stream: bool = False) -> Dict[str, Any]:
     """
     Rewrite a producer output descriptor for host-visible graph output.
 
     Producer staging is expressed in padded kernel-buffer coordinates. Host-visible
     output uses IO boundary/tiling extents, so this helper swaps in
     io_boundary_dimension/io_tiling_dimension and rebases whole-slice offsets into
-    IO-tile coordinates.
+    IO-tile coordinates. A stream port emits its whole padded tile, so its transfer
+    shape stays the staging `tiling_dimension`.
     """
 
     desc = dict(base)
-    offsets = [int(x) for x in base['offset']]
-    io_tile = [int(x) for x in base['io_tiling_dimension']]
-    io_boundary = [int(x) for x in base['io_boundary_dimension']]
-    traversal = list(base.get('tile_traversal', ()))
-
-    host_offsets: List[int] = []
-    for dim, offset in enumerate(offsets):
-        if offset == 0:
-            host_offsets.append(0)
-            continue
-
-        slice_extent = None
-        for item in traversal:
-            if int(item.get('dimension', -1)) != dim:
-                continue
-            stride = int(item.get('stride', 0))
-            wrap = int(item.get('wrap', 0))
-            if stride > 0 and wrap > 0:
-                slice_extent = stride * wrap
-                break
-
-        if slice_extent and offset % slice_extent == 0:
-            host_offsets.append((offset // slice_extent) * int(io_tile[dim]))
-        else:
-            host_offsets.append(offset)
-
-    desc['buffer_dimension'] = list(io_boundary)
-    desc['offset'] = host_offsets
-    desc['tiling_dimension'] = list(io_tile)
+    desc['buffer_dimension'] = list(base['io_boundary_dimension'])
+    desc['offset'] = host_offsets(base)
+    desc['logical_origin'] = list(base['logical_origin'])
+    desc['tiling_dimension'] = list(base['tiling_dimension'] if stream else base['io_tiling_dimension'])
+    desc['storage_layout'] = STORAGE_LAYOUT_LINEAR
     return desc

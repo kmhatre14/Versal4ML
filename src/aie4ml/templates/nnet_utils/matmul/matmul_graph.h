@@ -15,6 +15,11 @@ public:
   static constexpr unsigned K_SLICE    = ConfigT::K_SLICE;
   static constexpr unsigned N_SLICE    = ConfigT::N_SLICE;
 
+  // 'outer' splits the rows across the chains, so each tile reads its own lhs slice rather
+  // than sharing one per cascade column. padded_M is already the per-tile row extent.
+  static constexpr bool PARALLELISM_CONTRACT_OUTER = ConfigT::PARALLELISM_CONTRACT_OUTER;
+  static constexpr unsigned LHS_PORTS = PARALLELISM_CONTRACT_OUTER ? CAS_NUM * CAS_LENGTH : CAS_LENGTH;
+
   using a_t = typename ConfigT::a_t;
   using b_t = typename ConfigT::b_t;
   using c_t = typename ConfigT::c_t;
@@ -34,7 +39,7 @@ public:
   static_assert(C_TILE_BYTES <= BANK_BYTES,
                 "One C ping/pong tile must fit in one 16 KiB bank");
 
-  input_port inA[CAS_LENGTH];
+  input_port inA[LHS_PORTS];
   input_port inB[CAS_NUM * CAS_LENGTH];
   output_port outC[CAS_NUM];
   kernel kk[CAS_NUM * CAS_LENGTH];
@@ -47,33 +52,51 @@ public:
   {
     for (int idx = 0; idx < CAS_NUM * CAS_LENGTH; ++idx)
     {
-      const int tileRow = ROW_START + (idx / CAS_LENGTH);
-      const int tileCol = COL_START + (idx % CAS_LENGTH);
-      const bool is_last = (idx % CAS_LENGTH) == (CAS_LENGTH - 1);
+      const int pos = idx % CAS_LENGTH;
+      const int chain = idx / CAS_LENGTH;
+      const bool is_last = pos == CAS_LENGTH - 1;
+      const bool reverse = ConfigT::ALTERNATING_HORIZONTAL && ((ROW_START + chain) % 2 != 0);
+      const auto lhsLocation = ConfigT::INA_BUFFER_LOCATIONS[idx];
+      const auto rhsLocation = ConfigT::INB_BUFFER_LOCATIONS[idx];
+      const int tileCol = COL_START + (reverse ? CAS_LENGTH - 1 - pos : pos);
+      const int tileRow = ROW_START + chain;
 
       adf::location<adf::kernel>(kk[idx]) = adf::tile(tileCol, tileRow);
 
-      const int memCol = tileCol - 1;
-      const int memRow = tileRow;
+      if (lhsLocation.bank_count == 1) {
+        adf::location<adf::buffer>(kk[idx].in[0]) = adf::bank(
+          COL_START + lhsLocation.col, ROW_START + lhsLocation.row, lhsLocation.bank0);
+      } else {
+        adf::location<adf::buffer>(kk[idx].in[0]) = {
+          adf::bank(COL_START + lhsLocation.col, ROW_START + lhsLocation.row, lhsLocation.bank0),
+          adf::bank(COL_START + lhsLocation.col, ROW_START + lhsLocation.row, lhsLocation.bank1)
+        };
+      }
 
-      adf::location<adf::buffer>(kk[idx].in[0]) = {
-        adf::bank(memCol, memRow, 0),
-        adf::bank(memCol, memRow, 3)
-      };
-
-      adf::location<adf::buffer>(kk[idx].in[1]) = {
-        adf::bank(tileCol, memRow, 1),
-        adf::bank(tileCol, memRow, 2)
-      };
+      if (rhsLocation.bank_count == 1) {
+        adf::location<adf::buffer>(kk[idx].in[1]) = adf::bank(
+          COL_START + rhsLocation.col, ROW_START + rhsLocation.row, rhsLocation.bank0);
+      } else {
+        adf::location<adf::buffer>(kk[idx].in[1]) = {
+          adf::bank(COL_START + rhsLocation.col, ROW_START + rhsLocation.row, rhsLocation.bank0),
+          adf::bank(COL_START + rhsLocation.col, ROW_START + rhsLocation.row, rhsLocation.bank1)
+        };
+      }
 
       // Stack shares one B bank, but let compiler choose the offset.
-      adf::location<adf::stack>(kk[idx]) = adf::bank(tileCol, memRow, 1);
+      adf::location<adf::stack>(kk[idx]) = adf::bank(tileCol, tileRow, 1);
 
       if (is_last) {
-        adf::location<adf::buffer>(kk[idx].out[0]) = {
-          adf::bank(tileCol, tileRow, 0),
-          adf::bank(tileCol, tileRow, 3)
-        };
+        const auto outputLocation = ConfigT::OUTC_BUFFER_LOCATIONS[idx / CAS_LENGTH];
+        if (outputLocation.bank_count == 1) {
+          adf::location<adf::buffer>(kk[idx].out[0]) = adf::bank(
+            COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank0);
+        } else {
+          adf::location<adf::buffer>(kk[idx].out[0]) = {
+            adf::bank(COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank0),
+            adf::bank(COL_START + outputLocation.col, ROW_START + outputLocation.row, outputLocation.bank1)
+          };
+        }
       }
     }
   }
@@ -100,7 +123,7 @@ public:
     for (unsigned col = 0; col < CAS_LENGTH; ++col) {
       for (unsigned row = 0; row < CAS_NUM; ++row) {
         const int idx = row * CAS_LENGTH + col;
-        connect<>(inA[col], kk[idx].in[0]);
+        connect<>(inA[PARALLELISM_CONTRACT_OUTER ? idx : col], kk[idx].in[0]);
         dimensions(kk[idx].in[0]) = {padded_M * K_SLICE};
       }
     }

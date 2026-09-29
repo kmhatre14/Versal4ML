@@ -3,13 +3,11 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import subprocess
-from pathlib import Path
 from typing import Any, Optional
 
-from .ir import PhysicalIR, get_backend_context
+from .ir import get_backend_context
 from .ir.context import CONTEXT_ATTR, AIEBackendContext
 from .passes import run_aie_passes
 from .pipeline import DEFAULT_PIPELINE
@@ -18,7 +16,6 @@ from .simulation import (
     collect_outputs,
     dequantize_outputs,
     prepare_inputs,
-    read_aie_report,
     run_simulation_target,
     write_input_files,
 )
@@ -43,51 +40,29 @@ class AIEModel:
         return get_backend_context(self)
 
     def run_pipeline(self) -> 'AIEModel':
+        self.context.emitted = None
         run_aie_passes(self.context, [cls() for cls in DEFAULT_PIPELINE])
         return self
-
-    def _pipeline_json_path(self) -> Path:
-        return self.context.project_config.output_dir / 'aie_pipeline.json'
-
-    def _load_emitted_physical_plan(self) -> None:
-        ctx = self.context
-        source = self._pipeline_json_path()
-        if not source.exists():
-            raise FileNotFoundError(
-                f'Project directory "{ctx.project_config.output_dir}" exists but "{source.name}" is missing.'
-            )
-
-        data = json.loads(source.read_text())
-        try:
-            ctx.ir.physical = PhysicalIR.from_dict(data.get('physical'), require_plan_buffers=True)
-        except RuntimeError as exc:
-            raise RuntimeError(f'"{source}": {exc}') from exc
-
-    def _ensure_runtime_plan(self) -> None:
-        ctx = self.context
-        if ctx.ir.physical.plan and ctx.ir.physical.placements:
-            return
-
-        output_dir = ctx.project_config.output_dir
-        if not output_dir.exists():
-            self.run_pipeline()
-            return
-
-        self._load_emitted_physical_plan()
 
     def write(self) -> 'AIEModel':
         self.run_pipeline()
         AIEProjectEmitter().emit(self.context)
         return self
 
-    def build(self, make_target: str = 'all', env=None, log_to_stdout: bool = True) -> int:
+    def build(self, make_target: str = 'all', env=None, log_to_stdout: bool = True, jobs: Optional[int] = None) -> int:
+        """Run a target of the generated Makefile, writing the project first if needed.
+
+        make_target: 'all' compiles for the hardware target; others as in the Makefile ('x86com', ...).
+        env: environment for make (default: this process's).
+        log_to_stdout: stream the tools' output; otherwise it is captured into the log.
+        jobs: kernels compiled in parallel (make -jN); default: the AIE compiler's, 8.
+        """
         ctx = self.context
         output_dir = ctx.project_config.output_dir
-        self._ensure_runtime_plan()
-        if not output_dir.exists():
+        if ctx.emitted != ctx.configuration_fingerprint():  # never written, or configured differently since
             self.write()
 
-        cmd = ['make', make_target]
+        cmd = ['make', make_target] + ([f'-j{int(jobs)}'] if jobs else [])  # -jN: kernels compiled at once
         log.debug('Running %s in %s', ' '.join(cmd), output_dir)
 
         stdout = None if log_to_stdout else subprocess.PIPE
@@ -109,7 +84,15 @@ class AIEModel:
         *,
         quantize_in: bool = True,
         dequantize_out: bool = True,
+        aie_profile: bool = True,
     ):
+        """Simulate the compiled project on `X` and return its outputs.
+
+        X: input samples, one array or a dict by input tensor; one sample or `Iterations` of them.
+        simulator: 'x86' (functional) or 'aie' (cycle-accurate aiesim).
+        quantize_in / dequantize_out: convert inputs to and outputs from the ports' fixed-point types.
+        aie_profile: aiesim with per-kernel profiling, for report(); slower.
+        """
         ctx = self.context
         output_dir = ctx.project_config.output_dir
         if not output_dir.exists():
@@ -141,13 +124,16 @@ class AIEModel:
         if sim_key == 'x86':
             make_target = 'x86sim'
         elif sim_key == 'aie':
-            make_target = 'aiesim'
+            make_target = 'profile' if aie_profile else 'aiesim'
         else:
             raise ValueError(f'Unknown simulator "{simulator}". Expected one of: x86, aie.')
 
+        ctx = self.context
+        output_dir = ctx.project_config.output_dir
+        layout = self.write_inputs(X, quantize_in=quantize_in)
+
         log.info('Running %s simulation using make %s', ctx.project_config.project_name, make_target)
         run_simulation_target(output_dir, make_target)
-
         sim_out = collect_outputs(output_dir, sim_key, layout)
         final_out = dequantize_outputs(layout, sim_out) if dequantize_out else sim_out
 
@@ -160,8 +146,24 @@ class AIEModel:
             return _flatten_iters(next(iter(final_out.values())))
         return {k: _flatten_iters(v) for k, v in final_out.items()}
 
+    def write_inputs(self, X, *, quantize_in: bool = True):
+        """Write `X` into the written project's simulator input files, as `predict` does; returns the I/O layout."""
+        ctx = self.context
+        output_dir = ctx.project_config.output_dir
+        if ctx.emitted != ctx.configuration_fingerprint():
+            raise RuntimeError(
+                f'"{output_dir}" does not hold this model\'s project as configured now. Run write() or build() first.'
+            )
+        layout = build_io_layout(self)
+        prepared = prepare_inputs(layout, X, iterations=int(ctx.aie_config['Iterations']), quantize=quantize_in)
+        write_input_files(output_dir, layout, prepared, plio_width_bits=ctx.device.plio_width_bits)
+        return layout
+
     def report(self):
-        return read_aie_report(self)
+        """Resource, latency and per-kernel cycle report for this project."""
+        from .report import report
+
+        return report(self)
 
 
 def from_hls4ml(model) -> AIEModel:

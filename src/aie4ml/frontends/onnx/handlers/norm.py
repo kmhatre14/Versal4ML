@@ -1,7 +1,7 @@
 # Copyright 2025 D. Danopoulos, aie4ml
 # SPDX-License-Identifier: Apache-2.0
 
-"""Normalization ops: LayerNormalization and (HCCS) Softmax."""
+"""Normalization ops: LayerNormalization and (HCCS) Softmax; BatchNormalization is refused."""
 
 from __future__ import annotations
 
@@ -12,6 +12,15 @@ from ..context import OnnxImportContext
 from ..registry import onnx_handler
 from ..shapes import normalize_axis
 from ..utils import attr
+
+
+@onnx_handler('BatchNormalization')
+def _batch_norm(ctx: OnnxImportContext, node, node_name: str, directives: dict) -> None:
+    # Its per-channel scale folds exactly only into float weights, before quantization.
+    raise NotImplementedError(
+        f'{node_name}: fold BatchNormalization into the layer before it ahead of quantizing (a PyTorch eval-mode '
+        'export and onnxruntime quant_pre_process fold Conv + BatchNormalization).'
+    )
 
 
 @onnx_handler('LayerNormalization')
@@ -26,7 +35,7 @@ def _layer_norm(ctx: OnnxImportContext, node, node_name: str, directives: dict) 
     norm_shape = tuple(x_shape[axis:])
     epsilon = float(attr(node, 'epsilon', 1e-5))
 
-    x_tensor = ctx.source_for(x_name, node_name)
+    x_tensor = ctx.canonical_source(x_name, node_name)
     scale_tensor = ctx.parameter_source_for(scale_name, node_name)
     if not scale_tensor.is_parameter:
         raise ValueError(f'{node_name}: LayerNormalization Scale must be a constant initializer.')
@@ -61,12 +70,7 @@ def _layer_norm(ctx: OnnxImportContext, node, node_name: str, directives: dict) 
 def _softmax(ctx: OnnxImportContext, node, node_name: str, directives: dict) -> None:
     if len(node.input) != 1:
         raise ValueError(f'{node_name}: Softmax must have exactly 1 input.')
-    if 'hccs' not in directives:
-        raise ValueError(
-            f'{node_name}: ONNX Softmax lowering requires explicit HCCS directives; '
-            'this is a calibrated surrogate, not normal exponential softmax.'
-        )
-    src = ctx.source_for(node.input[0], node_name)
+    src = ctx.canonical_source(node.input[0], node_name)
     in_shape = ctx.output_shape(node.input[0], node_name)
     axis = normalize_axis(int(attr(node, 'axis', -1)), len(in_shape), node_name, 'Softmax')
     out_name = node.output[0]

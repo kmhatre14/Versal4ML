@@ -1,153 +1,96 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Tuple
 
-from ...ir import OpNode
+from ...errors import ConfigRefused
+from ...ir import ExecutionView, OpNode
 from ...op_impls.utils.tensor_view import map_view_axis
 from .boundary import row_complete_writer_count
 from .model import Connection, EdgeEntry, Endpoint
 
 
 class TransportCollector:
-    """Expand logical tensor/view connectivity into semantic transport entries."""
+    """Expand the execution graph's connectivity, views included, into semantic transport entries.
 
-    def __init__(self, ctx):
+    It reads the execution IR only: entries, the values they read and write, and the graph boundary.
+    """
+
+    def __init__(self, execution, ctx=None):
+        self.execution = execution
+        # The backend context is optional: only the PL re-multicast relay needs it (it reads the
+        # logical IR's pl_cuts and tensor shapes, which the execution IR does not carry). Callers
+        # that only probe connectivity (e.g. the parallelism search) may omit it.
         self.ctx = ctx
-
-    def collect(self, nodes: List[OpNode]) -> List[EdgeEntry]:
+        self.producers: Dict[str, Tuple[OpNode, str]] = {
+            tname: (inst.node, inst.ports.outputs[tname].group) for inst in execution for tname in inst.outputs
+        }
         # Re-multicast relay: cut-in tensors sliced into row-groups get their graph-input PLIO
         # writer count PINNED to K/G here (K = PL kernel shard count, G = #row-groups) so the memtile
         # fans K writers out to the consumer's cascade columns instead of demanding one PLIO port per
-        # column. Keyed by cut-in tensor name; consumed in _group_edges.
+        # column. Keyed by cut-in tensor name; filled by _pin_relay_writer_count, consumed in _group_edges.
         self._graph_input_writer_counts: Dict[str, int] = {}
-        return self._group_edges(self._collect_connections(nodes))
 
-    def _collect_connections(self, nodes: List[OpNode]) -> List[Connection]:
-        producers: Dict[str, Tuple[OpNode, str]] = {}
+    def collect(self) -> List[EdgeEntry]:
+        return self._group_edges(self._collect_connections())
 
-        # collect producers
-        for n in nodes:
-            inst = self._kernel_inst(n)
-            if not inst:
-                continue
-            for t in getattr(n, 'outputs', []):
-                tname = t.name
-                pg = inst.ports.outputs[tname].group
-                producers[tname] = (n, pg)
-
+    def input_connections(self, inst) -> List[Connection]:
+        """The legs into one instance: from a kernel, through a folded view, or from the graph boundary."""
         connections: List[Connection] = []
-        seen_outputs: set[str] = set()
-        graph_output_names = set(self.ctx.ir.logical.output_tensor_names)
-        for name in graph_output_names:
-            tensor = self.ctx.ir.logical.tensors[name]
-            if tensor.producer is not None and tensor.producer.op_type in ('slice', 'split'):
-                raise NotImplementedError(f'{name}: slice-backed graph outputs are not implemented.')
-
-        # inputs — skip parameter tensors
-        for n in nodes:
-            inst = self._kernel_inst(n)
-            if not inst:
-                continue
-            for t in getattr(n, 'inputs', []):
-                if t.is_parameter:
-                    continue
-                tname = t.name
-                cg = inst.ports.inputs[tname].group
-                concat_view = self._concat_view_for_tensor(t)
-                if concat_view is not None:
-                    connections.extend(self._concat_connections(n, t, cg, concat_view, producers))
-                    seen_outputs.add(tname)
-                    for item in concat_view.get('slices', []):
-                        seen_outputs.add(str(item['input']))
-                    continue
-                slice_view = self._slice_view_for_tensor(t)
-                if slice_view is not None:
-                    connections.append(self._slice_connection(n, t, cg, slice_view, producers))
-                    seen_outputs.add(tname)
-                    seen_outputs.add(str(slice_view['source']))
-                    continue
-                if tname in producers:
-                    p, pg = producers[tname]
-                    connections.append(
-                        Connection(
-                            tname,
-                            Endpoint(p, tname, pg),
-                            Endpoint(n, tname, cg),
-                        )
-                    )
-                    seen_outputs.add(tname)
+        for item in inst.inputs:
+            tname = item.tensor
+            cg = inst.ports.inputs[tname].group
+            view = self.execution.values[tname].view
+            if view is not None:
+                if view.kind == 'concat':
+                    connections.extend(self._concat_connections(inst.node, tname, cg, view))
                 else:
-                    connections.append(
-                        Connection(
-                            tname,
-                            Endpoint(None, tname, 'graph_input'),
-                            Endpoint(n, tname, cg),
-                        )
-                    )
-
-        # graph outputs
-        for n in nodes:
-            inst = self._kernel_inst(n)
-            if not inst:
-                continue
-            for t in getattr(n, 'outputs', []):
-                tname = t.name
-                if tname not in graph_output_names and tname in seen_outputs:
-                    continue
-                pg = inst.ports.outputs[tname].group
+                    connections.append(self._slice_connection(inst.node, tname, cg, view))
+            elif tname in self.producers:
+                p, pg = self.producers[tname]
+                connections.append(Connection(tname, Endpoint(p, tname, pg), Endpoint(inst.node, tname, cg)))
+            else:
                 connections.append(
-                    Connection(
-                        tname,
-                        Endpoint(n, tname, pg),
-                        None,
-                    )
+                    Connection(tname, Endpoint(None, tname, 'graph_input'), Endpoint(inst.node, tname, cg))
                 )
-
         return connections
 
-    def _concat_view_for_tensor(self, tensor) -> Optional[Dict[str, Any]]:
-        producer = tensor.producer
-        if producer is None or producer.op_type != 'concat':
-            return None
-        trait = producer.traits.get('concat_view')
-        if trait is None:
-            raise ValueError(f'{producer.name}: concat node is missing concat_view trait.')
-        data = dict(trait.data)
-        if data.get('output') != tensor.name:
-            raise ValueError(f'{producer.name}: concat_view output does not match tensor {tensor.name!r}.')
-        return data
+    def output_connections(self, inst, read) -> List[Connection]:
+        """The graph-boundary legs out of one instance: its graph outputs, and any output nothing in `read` reads."""
+        return [
+            Connection(tname, Endpoint(inst.node, tname, inst.ports.outputs[tname].group), None)
+            for tname in inst.outputs
+            if tname in self.execution.graph_outputs or tname not in read
+        ]
 
-    def _slice_view_for_tensor(self, tensor) -> Optional[Dict[str, Any]]:
-        producer = tensor.producer
-        if producer is None or producer.op_type not in ('slice', 'split'):
-            return None
-        trait = producer.traits.get('slice_view')
-        if trait is None:
-            raise ValueError(f'{producer.name}: {producer.op_type} node is missing slice_view trait.')
-        data = dict(trait.data)
-        matches = [item for item in data.get('slices', []) if item.get('output') == tensor.name]
-        if len(matches) != 1:
-            raise ValueError(f'{producer.name}: slice_view does not define output tensor {tensor.name!r} exactly once.')
-        return {
-            'source': str(data['source']),
-            'axis': int(data['axis']),
-            'start': int(matches[0]['start']),
-            'extent': int(matches[0]['extent']),
-        }
+    def _collect_connections(self) -> List[Connection]:
+        for name in self.execution.graph_outputs:
+            view = self.execution.values[name].view
+            if view is not None:
+                raise NotImplementedError(f'{name}: {view.kind}-backed graph outputs are not implemented.')
+
+        connections: List[Connection] = []
+        read: set[str] = set()
+        for inst in self.execution:
+            connections.extend(self.input_connections(inst))
+            for item in inst.inputs:
+                view = self.execution.values[item.tensor].view
+                read.update(view.sources if view is not None else (item.tensor,))
+        for inst in self.execution:
+            connections.extend(self.output_connections(inst, read))
+        return connections
 
     def _slice_connection(
         self,
         consumer: OpNode,
-        slice_tensor,
+        slice_tensor: str,
         consumer_group: str,
-        slice_view: Dict[str, Any],
-        producers: Dict[str, Tuple[OpNode, str]],
+        view: ExecutionView,
     ) -> Connection:
-        source_name = str(slice_view['source'])
+        part = view.parts[0]
+        source_name = part.source
         producer, producer_group = self._kernel_source(
-            slice_tensor.name,
+            slice_tensor,
             source_name,
-            producers,
             view_kind='slice',
         )
         if producer is None:
@@ -163,12 +106,12 @@ class TransportCollector:
         ports, offset_base, buffer_dimension = self._slice_producer_ports(
             producer,
             source_name,
-            int(slice_view['axis']),
-            int(slice_view['start']),
-            int(slice_view['extent']),
+            view.axis,
+            part.start,
+            part.extent,
         )
         return Connection(
-            slice_tensor.name,
+            slice_tensor,
             Endpoint(
                 producer,
                 source_name,
@@ -177,7 +120,7 @@ class TransportCollector:
                 offset_base=offset_base,
                 buffer_dimension=buffer_dimension,
             ),
-            Endpoint(consumer, slice_tensor.name, consumer_group),
+            Endpoint(consumer, slice_tensor, consumer_group),
         )
 
     def _graph_input_slice_connection(
@@ -201,7 +144,9 @@ class TransportCollector:
     def _pin_relay_writer_count(self, cut_in_name: str, extent: int) -> None:
         """Pin the per-row-group PLIO writer count K/G for a sliced cut-in. K = PL kernel shard
         count = the cut-out producer's output port count; G = full_tokens / extent (the row-group
-        count). Stored per cut-in tensor for _group_edges to apply."""
+        count). Stored per cut-in tensor for _group_edges to apply. A no-op without a context."""
+        if self.ctx is None:
+            return
         cut = next((c for c in self.ctx.ir.logical.pl_cuts if c.cut_in_tensor == cut_in_name), None)
         if cut is None:
             return
@@ -209,11 +154,14 @@ class TransportCollector:
         producer = self.ctx.ir.logical.tensors[cut_out].producer
         if producer is None:
             return
-        k = int(self._kernel_inst(producer).ports.outputs[cut_out].count)
+        producer_inst = self._kernel_inst(producer)
+        if producer_inst is None:  # a partial execution graph (parallelism probe) may omit it
+            return
+        k = int(producer_inst.ports.outputs[cut_out].count)
         full = int(self.ctx.ir.logical.tensors[cut_in_name].shape[-2])  # token axis of (b, tok, feat)
         groups = max(1, full // int(extent))
         if k % groups != 0:
-            raise NotImplementedError(
+            raise ConfigRefused(
                 f'{cut_in_name}: PL kernel shard count {k} is not divisible by {groups} row-groups; '
                 'the re-multicast relay needs K/G whole streams per group.'
             )
@@ -223,7 +171,7 @@ class TransportCollector:
         self, producer: OpNode, source_tensor: str, axis: int, start: int, extent: int
     ) -> Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]:
         inst = self._kernel_inst(producer)
-        view = inst.config.io_views[source_tensor]
+        view = inst.port_views[source_tensor]
         axis_dim = self._view_axis_to_buffer_dim(view, axis)
         total_ports = int(inst.ports.outputs[source_tensor].count)
         end = int(start) + int(extent)
@@ -236,7 +184,7 @@ class TransportCollector:
                 overlapping.append((int(port), port_start, port_end, desc))
 
         if not overlapping:
-            raise NotImplementedError(
+            raise ConfigRefused(
                 f'{source_tensor}: slice range [{start}, {end}) overlaps no producer port on axis {axis}.'
             )
 
@@ -247,7 +195,7 @@ class TransportCollector:
             ranges = sorted((port_start, port_end) for _, port_start, port_end, _ in overlapping)
             contiguous = all(left[1] == right[0] for left, right in zip(ranges, ranges[1:]))
             if ranges[0][0] != start or ranges[-1][1] != end or not contiguous:
-                raise NotImplementedError(
+                raise ConfigRefused(
                     f'{source_tensor}: slice range [{start}, {end}) does not align exactly with producer ports.'
                 )
             dims = list(overlapping[0][3]['buffer_dimension'])
@@ -274,55 +222,51 @@ class TransportCollector:
                 dims[axis_dim] = int(extent)
                 base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
                 return (port,), base, tuple(dims)
-            raise NotImplementedError(
+            raise ConfigRefused(
                 f'{source_tensor}: slice range [{start}, {end}) crosses producer port {port} '
                 f'range [{port_start}, {port_end}); packed slice/relay is not implemented.'
             )
 
         spanning = [p for p, port_start, port_end, _ in overlapping if port_start <= start and port_end >= end]
         if len(spanning) > 1:
-            raise NotImplementedError(
+            raise ConfigRefused(
                 f'{source_tensor}: slice range [{start}, {end}) on axis {axis} is spanned by '
                 f'{len(spanning)} producer ports {spanning} of {producer.name!r}, i.e. the producer '
                 f'partitions a different axis than the one being sliced. Each port holds only part of '
                 f'the sliced data, so no single-port read is correct. Re-stage the producer to partition '
                 f'axis {axis} (for an elementwise op, pin staging_contract).'
             )
-        raise NotImplementedError(
+        raise ConfigRefused(
             f'{source_tensor}: slice range [{start}, {end}) does not align exactly with producer ports.'
         )
 
     def _concat_connections(
         self,
         consumer: OpNode,
-        concat_tensor,
+        concat_tensor: str,
         consumer_group: str,
-        concat_view: Dict[str, Any],
-        producers: Dict[str, Tuple[OpNode, str]],
+        concat_view: ExecutionView,
     ) -> List[Connection]:
-        ports_by_source = self._concat_consumer_ports(consumer, concat_tensor.name, concat_view)
+        ports_by_source = self._concat_consumer_ports(consumer, concat_tensor, concat_view)
         conns: List[Connection] = []
-        for item in concat_view.get('slices', []):
-            source_name = str(item['input'])
-            ports = tuple(ports_by_source.get(source_name, ()))
+        for part in concat_view.parts:
+            source_name = part.source
+            ports = tuple(ports_by_source[source_name])
             if not ports:
                 continue
-            offset_base = self._concat_consumer_offset_base(
-                consumer, concat_tensor.name, concat_view, int(item['start'])
-            )
+            offset_base = self._concat_consumer_offset_base(consumer, concat_tensor, concat_view, part.start)
             producer, producer_group = self._kernel_source(
-                concat_tensor.name,
+                concat_tensor,
                 source_name,
-                producers,
                 view_kind='concat',
             )
             conns.append(
                 Connection(
-                    concat_tensor.name,
+                    concat_tensor,
                     Endpoint(producer, source_name, producer_group),
                     Endpoint(
                         consumer,
-                        concat_tensor.name,
+                        concat_tensor,
                         consumer_group,
                         ports=ports,
                         offset_base=offset_base,
@@ -332,30 +276,24 @@ class TransportCollector:
         return conns
 
     def _concat_consumer_offset_base(
-        self, consumer: OpNode, concat_tensor: str, concat_view: Dict[str, Any], start: int
+        self, consumer: OpNode, concat_tensor: str, concat_view: ExecutionView, start: int
     ) -> Tuple[int, ...]:
         inst = self._kernel_inst(consumer)
-        view = inst.config.io_views[concat_tensor]
-        axis_dim = self._view_axis_to_buffer_dim(view, int(concat_view['axis']))
+        view = inst.port_views[concat_tensor]
+        axis_dim = self._view_axis_to_buffer_dim(view, concat_view.axis)
         return tuple(int(start) if dim == axis_dim else 0 for dim in range(view.rank))
 
     def _concat_consumer_ports(
-        self, consumer: OpNode, concat_tensor: str, concat_view: Dict[str, Any]
+        self, consumer: OpNode, concat_tensor: str, concat_view: ExecutionView
     ) -> Dict[str, List[int]]:
         inst = self._kernel_inst(consumer)
         if inst is None:
             raise RuntimeError(f'{concat_tensor}: concat consumer {consumer.name!r} is not resolved.')
         total_ports = int(inst.ports.inputs[concat_tensor].count)
-        slices = [
-            (str(item['input']), int(item['start']), int(item['start']) + int(item['extent']))
-            for item in concat_view.get('slices', [])
-        ]
-        if not slices:
-            raise ValueError(f'{concat_tensor}: concat_view has no input slices.')
-
+        slices = [(part.source, part.start, part.start + part.extent) for part in concat_view.parts]
         out: Dict[str, List[int]] = {name: [] for name, _, _ in slices}
-        axis = int(concat_view['axis'])
-        view = inst.config.io_views[concat_tensor]
+        axis = concat_view.axis
+        view = inst.port_views[concat_tensor]
         axis_dim = self._view_axis_to_buffer_dim(view, axis)
         for port in range(total_ports):
             desc = inst.variant.describe_input_staging(consumer, inst.config, concat_tensor, port, None, None)
@@ -363,7 +301,7 @@ class TransportCollector:
 
             owners = [name for name, lo, hi in slices if start >= lo and end <= hi]
             if len(owners) != 1:
-                raise NotImplementedError(
+                raise ConfigRefused(
                     f'{concat_tensor}: concat consumer port {port} axis {axis} range [{start}, {end}) does not '
                     'fit exactly inside one concat input slice; packed concat/relay is not implemented.'
                 )
@@ -435,27 +373,25 @@ class TransportCollector:
         self,
         logical_tensor: str,
         source_name: str,
-        producers: Dict[str, Tuple[OpNode, str]],
         *,
         view_kind: str,
     ) -> Tuple[OpNode, str]:
-        if source_name in producers:
-            return producers[source_name]
+        if source_name in self.producers:
+            return self.producers[source_name]
 
-        tensor = self.ctx.ir.logical.tensors.get(source_name)
-        if tensor is None:
+        value = self.execution.values.get(source_name)
+        if value is None:
             raise ValueError(f'{logical_tensor}: {view_kind} source tensor {source_name!r} does not exist.')
-        if tensor.producer is not None and tensor.producer.is_placeholder:
+        if value.view is not None:
             raise NotImplementedError(
-                f'{logical_tensor}: chained view transport through {tensor.producer.op_type} '
-                f'{tensor.producer.name!r} is not implemented.'
+                f'{logical_tensor}: chained view transport through {value.view.kind} '
+                f'{value.view.node!r} is not implemented.'
             )
-        if tensor.producer is not None:
+        if value.producer is not None:
             raise RuntimeError(
-                f'{logical_tensor}: {view_kind} source producer {tensor.producer.name!r} has no resolved '
-                'execution output.'
+                f'{logical_tensor}: {view_kind} source producer {value.producer!r} has no resolved ' 'execution output.'
             )
-        if source_name not in self.ctx.ir.logical.input_tensor_names:
+        if source_name not in self.execution.graph_inputs:
             raise RuntimeError(
                 f'{logical_tensor}: {view_kind} source tensor {source_name!r} has no producer and is not a '
                 'declared graph input.'
@@ -467,7 +403,7 @@ class TransportCollector:
         return (None, 'graph_input')
 
     def _kernel_inst(self, node):
-        return self.ctx.ir.execution.get(node.name) if node else None
+        return self.execution.get(node.name) if node else None
 
     def _producer_port_count(self, endpoint: Endpoint):
         if endpoint.node is None:

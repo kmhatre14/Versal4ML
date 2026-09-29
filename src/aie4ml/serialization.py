@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .aie_types import QuantIntent
-from .ir.graph import ExecutionEntry, OpNode
+from .ir.graph import ExecutionInstance, OpNode
 from .op_impls.common_types import to_plain
 
 
@@ -20,7 +20,12 @@ def dump_pipeline_ir(ctx, destination: Path) -> None:
     data = {
         'logical': [serialize_logical_node(node) for node in ctx.ir.logical],
         'execution': [serialize_op_impl_instance(inst) for inst in ctx.ir.execution],
+        'execution_values': [
+            {'name': v.name, 'producer': v.producer, 'view': v.view.node if v.view else None}
+            for v in ctx.ir.execution.values.values()
+        ],
         'physical': serialize_physical_ir(ctx.ir.physical),
+        'optimizer': ctx.ir.optimizer,
     }
 
     # Enums (e.g. a QuantIntent's rounding mode inside a PL subgraph cut) are written as their value.
@@ -33,12 +38,10 @@ def serialize_logical_node(node: OpNode) -> Dict[str, Any]:
     return {
         'name': node.name,
         'op_type': node.op_type,
-        'dialect': node.dialect,
         'inputs': [t.name for t in node.inputs],
         'outputs': [t.name for t in node.outputs],
         'traits': {name: trait.data for name, trait in node.traits.items()},
         'metadata': metadata,
-        # TODO: serialize node.artifacts (external .npy blobs + references)
     }
 
 
@@ -61,13 +64,16 @@ def _serialize_quant_metadata(quant_meta: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def serialize_op_impl_instance(inst: ExecutionEntry) -> Dict[str, Any]:
+def serialize_op_impl_instance(inst: ExecutionInstance) -> Dict[str, Any]:
     return {
         'node': inst.name,
+        'op_type': inst.op_type,
         'variant_id': inst.variant.variant_id,
+        'inputs': [to_plain(item) for item in inst.inputs],
+        'outputs': list(inst.outputs),
         'ports': to_plain(inst.ports),
         'io_route': to_plain(inst.io_route),
-        'io_views': to_plain(inst.io_views),
+        'port_views': to_plain(inst.port_views),
         'graph_header': inst.graph_header,
         'graph_name': inst.graph_name,
         'param_template': inst.param_template,

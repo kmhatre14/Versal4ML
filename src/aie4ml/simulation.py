@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Tuple
 
 import numpy as np
 
@@ -19,148 +18,6 @@ log = logging.getLogger(__name__)
 
 def _is_float_format(fmt: str) -> bool:
     return (fmt or '') in FLOAT_FORMATS
-
-
-def read_aie_report(model_or_path: Union[object, str, Path]) -> Dict:
-    model = None
-    if hasattr(model_or_path, '_aie_backend_context'):
-        model = model_or_path
-        from .ir import get_backend_context
-
-        output_dir = get_backend_context(model).project_config.output_dir
-    else:
-        output_dir = Path(model_or_path)
-    output_dir = output_dir.resolve()
-
-    ii_info = _analyze_aie_out_interval(output_dir)
-    graph_info = _read_aie_graph_stats(output_dir)
-    report = {}
-
-    global_ii = ii_info.get('global', {})
-    if global_ii and model is not None:
-        ops_per_inf = compute_ops(model)
-        total_ops = ops_per_inf
-        report['throughput'] = {
-            'Avg_GOPs': round((total_ops / global_ii['avg_ns']), 3),
-            'Min_GOPs': round((total_ops / global_ii['min_ns']), 3),
-            'Max_GOPs': round((total_ops / global_ii['max_ns']), 3),
-        }
-
-    report['output_interval'] = ii_info
-    report['AIE_info'] = graph_info
-
-    return report
-
-
-def _read_aie_graph_stats(output_dir: Path) -> Dict:
-    report_path = output_dir / 'Work' / 'reports' / 'app_mapping_analysis_report.txt'
-
-    if report_path.exists():
-        try:
-            with open(report_path) as f:
-                text = f.read().strip('\n')
-            return text.splitlines()
-        except Exception as e:
-            return f'error Failed to read AIE graph report: {e} in {str(report_path)}'
-
-    return 'No AIE graph report found. Run AIE hardware compilation to generate it.'
-
-
-def _analyze_aie_out_interval(output_dir: Path) -> Dict:
-    data_dir = output_dir / 'aiesimulator_output' / 'data'
-
-    if not data_dir.exists():
-        return {}
-
-    per_file = {}
-    all_lat = []
-
-    for fp in sorted(data_dir.glob('y_p*.txt')):
-        lst = _parse_timing(fp)
-        if lst:
-            per_file[fp.name] = {
-                'min_ns': round(min(lst), 3),
-                'max_ns': round(max(lst), 3),
-                'avg_ns': round(sum(lst) / len(lst), 3),
-                'samples': len(lst),
-            }
-            all_lat.extend(lst)
-
-    if not all_lat:
-        return {}
-
-    return {
-        'global': {
-            'min_ns': round(min(all_lat), 3),
-            'max_ns': round(max(all_lat), 3),
-            'avg_ns': round(sum(all_lat) / len(all_lat), 3),
-            'samples': len(all_lat),
-        },
-        'per_port': per_file,
-    }
-
-
-def _parse_timing(path: Path) -> List[float]:
-    """Return TLAST-to-TLAST intervals (in nanoseconds)."""
-    regex = re.compile(r'^T\s+(\d+)\s*(ps|ns|us|ms|s)', re.IGNORECASE)
-
-    lat = []
-    last_tlast_time = None
-    current_time = None
-
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-
-            m = regex.match(line)
-            if m:
-                val, unit = m.groups()
-                current_time = _convert_to_ns(int(val), unit)
-                continue
-
-            if 'TLAST' in line.upper():
-                if last_tlast_time is not None and current_time is not None:
-                    dt = current_time - last_tlast_time
-                    if dt >= 0:
-                        lat.append(dt)
-                last_tlast_time = current_time
-
-    return lat
-
-
-def _convert_to_ns(value: int, unit: str) -> float:
-    if unit == 'ps':
-        return value / 1000
-    if unit == 'ns':
-        return value
-    if unit == 'us':
-        return value * 1000
-    if unit == 'ms':
-        return value * 1_000_000
-    if unit == 's':
-        return value * 1_000_000_000
-    raise ValueError(f'Unknown time unit: {unit}')
-
-
-def compute_ops(model):
-    ctx = get_backend_context(model)
-
-    ops = 0
-    for node in ctx.ir.logical:
-        if node.op_type not in ('dense', 'matmul'):
-            continue
-
-        n_in = int(node.metadata['n_in'])
-        n_out = int(node.metadata['n_out'])
-        out_shape = [int(x) for x in node.outputs[0].shape]
-
-        independent_extent = 1
-        for dim in out_shape[:-1]:
-            independent_extent *= int(dim)
-
-        ops += 2 * n_in * n_out * independent_extent
-
-    return ops
 
 
 @dataclass
@@ -195,9 +52,30 @@ class IOPortLayout:
         return [int(x) for x in self.staging['offset']]
 
     @property
+    def transfer_bytes(self) -> int:
+        """Bytes one inference moves through this port: its tile, or more when the port frames the
+        tile in whole transfer units. The padding follows the tile and is not part of the tensor."""
+        element = int(self.dtype.width) // 8
+        tile = int(np.prod(self.numpy_tile_shape)) * element
+        framed = int(self.staging.get('transfer_bytes', tile))
+        if framed < tile or framed % element:
+            raise ValueError(
+                f'{self.tensor}: a {framed}-byte transfer cannot carry a {tile}-byte tile of {element}-byte elements.'
+            )
+        return framed
+
+    @property
+    def logical_origin(self) -> List[int]:
+        # Where this port's window starts in the tensor, signed: negative means it opens on
+        # padding, before the data (a conv frame's zero border).
+        return [int(x) for x in self.staging['logical_origin']]
+
+    @property
     def tiling_dimension(self) -> List[int]:
-        # Files stream IO tiles, not kernel tiles.
-        return [int(x) for x in self.staging['io_tiling_dimension']]
+        # The shape a PLIO file carries per iteration: the logical IO tile for a DMA-fed buffer
+        # port, the whole padded port tile for a stream port. `io_tiling_dimension` bounds the
+        # logical elements inside it either way.
+        return [int(x) for x in self.staging['tiling_dimension']]
 
     @property
     def numpy_boundary_shape(self) -> Tuple[int, ...]:
@@ -222,12 +100,13 @@ class IOLayout:
 
 def build_io_layout(model) -> IOLayout:
     """
-    Build a canonical per-port IO layout strictly from:
-      - ctx.ir.physical.plan['buffers']
+    Build the canonical per-port layout published by the physical plan.
     """
     ctx = get_backend_context(model)
     plan = ctx.ir.physical.plan
-    buffers = plan['buffers']
+    io_ports = plan.get('io_ports')
+    if not isinstance(io_ports, list):
+        raise RuntimeError('Physical plan is missing io_ports required for IO layout reconstruction.')
 
     inputs: Dict[str, List[IOPortLayout]] = {}
     outputs: Dict[str, List[IOPortLayout]] = {}
@@ -237,59 +116,36 @@ def build_io_layout(model) -> IOLayout:
     # correct (else N consumers would over-count the streams N-fold).
     seen_ifm_ports: set = set()
 
-    for buf in buffers:
-        tensor = buf['tensor']
+    for item in io_ports:
+        direction = item.get('direction')
+        if direction not in ('input', 'output'):
+            raise RuntimeError(f'Physical plan contains invalid IO direction {direction!r}.')
+        tensor = item.get('tensor')
+        if not tensor:
+            raise RuntimeError('Physical plan contains an IO port without a tensor name.')
+        staging = item.get('staging')
+        dtype = _dtype_from_plan(item.get('dtype'))
+        if staging is None:
+            raise RuntimeError(f'{tensor}: physical plan is missing graph-{direction} staging data.')
+        if dtype is None:
+            raise RuntimeError(f'{tensor}: physical plan is missing graph-{direction} dtype data.')
 
-        for writer in buf['writers']:
-            if writer['source_type'] != 'plio':
+        port_idx = int(item['port'])
+        if direction == 'input':
+            # Multicast cut-in: materialize emits one io_ports entry per consumer buffer for the
+            # same PLIO stream; count that (tensor, port) once.
+            if (tensor, port_idx) in seen_ifm_ports:
                 continue
-            if writer['source_endpoint']['name'] != 'ifm':
-                continue
-            port = int(writer['source_endpoint']['port'])
-            if (tensor, port) in seen_ifm_ports:
-                continue  # multicast cut-in: this PLIO stream was already counted
-            seen_ifm_ports.add((tensor, port))
-            st = writer.get('staging')
-            dtype = _dtype_from_plan(writer.get('dtype'))
-            if st is None:
-                raise RuntimeError(f'{tensor}: physical plan is missing graph-input staging data.')
-            if dtype is None:
-                raise RuntimeError(f'{tensor}: physical plan is missing graph-input dtype data.')
-
-            inputs.setdefault(tensor, []).append(
-                IOPortLayout(
-                    direction='input',
-                    port=port,
-                    tensor=tensor,
-                    descriptor=writer['descriptor'],
-                    staging=st,
-                    dtype=dtype,
-                )
-            )
-
-        for reader in buf['readers']:
-            if reader.get('target_type') != 'plio':
-                continue
-            if reader['target_endpoint']['name'] != 'ofm':
-                continue
-            port = int(reader['target_endpoint']['port'])
-            st = reader.get('staging')
-            dtype = _dtype_from_plan(reader.get('dtype'))
-            if st is None:
-                raise RuntimeError(f'{tensor}: physical plan is missing graph-output staging data.')
-            if dtype is None:
-                raise RuntimeError(f'{tensor}: physical plan is missing graph-output dtype data.')
-
-            outputs.setdefault(tensor, []).append(
-                IOPortLayout(
-                    direction='output',
-                    port=port,
-                    tensor=tensor,
-                    descriptor=reader['descriptor'],
-                    staging=st,
-                    dtype=dtype,
-                )
-            )
+            seen_ifm_ports.add((tensor, port_idx))
+        port = IOPortLayout(
+            direction=direction,
+            port=port_idx,
+            tensor=tensor,
+            descriptor=item['descriptor'],
+            staging=staging,
+            dtype=dtype,
+        )
+        (inputs if direction == 'input' else outputs).setdefault(tensor, []).append(port)
 
     for t in inputs:
         inputs[t] = sorted(inputs[t], key=lambda p: p.port)
@@ -355,10 +211,10 @@ def write_input_files(output_dir: Path, layout: IOLayout, prepared_inputs: Dict[
         data = prepared_inputs[tensor]
         for p in ports:
             vals_per_line = max(1, int(plio_width_bits) // int(p.dtype.width))
-            tile = _extract_port_tile(data, p)
+            values = _framed(_extract_port_tile(data, p), p)
             file_path = data_dir / f'ifm_c{p.port}.txt'
             with open(file_path, 'w') as handle:
-                _write_values(handle, tile.flatten(order='C'), vals_per_line)
+                _write_values(handle, values, vals_per_line)
 
 
 def _write_values(stream, values, vals_per_line):
@@ -420,41 +276,49 @@ def _quantize_to_int(data: np.ndarray, dtype: AIEDataType) -> np.ndarray:
     return clipped.astype(dtype_for_precision(dtype.width, dtype.signed), copy=False)
 
 
+def _framed(tiles: np.ndarray, port: IOPortLayout) -> np.ndarray:
+    """The values a port moves, one transfer per iteration: each iteration's tile, then the zeros
+    that fill it to the port's transfer size. `tiles` carries a leading iteration axis."""
+    per_iteration = tiles.reshape(tiles.shape[0], -1)
+    padding = port.transfer_bytes // (int(port.dtype.width) // 8) - per_iteration.shape[1]
+    if padding == 0:
+        return per_iteration.reshape(-1)
+    zeros = np.zeros((per_iteration.shape[0], padding), dtype=per_iteration.dtype)
+    return np.concatenate([per_iteration, zeros], axis=1).reshape(-1)
+
+
 def _extract_port_tile(data: np.ndarray, port: IOPortLayout) -> np.ndarray:
-    rank = port.rank
+    """The tile one port carries: its window over the tensor, clipped, the rest left zero."""
     tile = np.zeros((data.shape[0], *port.numpy_tile_shape), dtype=data.dtype)
-
-    src_slices = [slice(None)] * (rank + 1)
-    dst_slices = [slice(None)] * (rank + 1)
-    for d in range(rank):
-        axis = rank - d
-        start = int(port.offset[d])
-        size = int(port.tiling_dimension[d])
-        bound = int(port.io_boundary_dimension[d])
-        take = min(size, max(0, bound - start))
-
-        src_slices[axis] = slice(start, start + take)
-        dst_slices[axis] = slice(0, take)
-
-    tile[tuple(dst_slices)] = data[tuple(src_slices)]
+    src, dst = _window_slices(port, data.shape[1:])
+    tile[(slice(None), *dst)] = data[(slice(None), *src)]
     return tile
 
 
 def _insert_port_tile(out: np.ndarray, tile: np.ndarray, port: IOPortLayout) -> None:
-    rank = port.rank
-    dst_slices = [slice(None)] * (rank + 1)
-    src_slices = [slice(None)] * (rank + 1)
-    for d in range(rank):
-        axis = rank - d
-        start = int(port.offset[d])
-        size = int(port.tiling_dimension[d])
-        bound = int(port.io_boundary_dimension[d])
-        take = min(size, max(0, bound - start))
+    """The inverse: keep the part of the tile that lands inside the tensor."""
+    src, dst = _window_slices(port, out.shape[1:])
+    out[(slice(None), *src)] = tile[(slice(None), *dst)]
 
-        dst_slices[axis] = slice(start, start + take)
-        src_slices[axis] = slice(0, take)
 
-    out[tuple(dst_slices)] = tile[tuple(src_slices)]
+def _window_slices(port: IOPortLayout, tensor_shape):
+    """Intersect a port's window with the tensor, per axis, in numpy order.
+
+    The window starts at `logical_origin` (signed) and spans the transfer shape; everything
+    outside the tensor is padding the host leaves at zero.
+    """
+    tensor_slices, tile_slices = [], []
+    for axis, extent in enumerate(tensor_shape):
+        dim = port.rank - 1 - axis  # numpy axis -> descriptor axis (buffer order)
+        start = int(port.logical_origin[dim])
+        span = int(port.numpy_tile_shape[axis])
+        bound = min(int(extent), int(port.numpy_boundary_shape[axis]))
+        first = max(0, start)
+        last = min(bound, start + span)
+        take = max(0, last - first)
+        tensor_slices.append(slice(first, first + take))
+        tile_slices.append(slice(first - start, first - start + take))
+    return tuple(tensor_slices), tuple(tile_slices)
 
 
 def _read_output_file(path: Path, port: IOPortLayout) -> np.ndarray:

@@ -1,7 +1,18 @@
+"""hls4ml/QKeras frontend: a QDense stack converted through the AIE backend."""
+
 import os
+import random
 from pathlib import Path
 
+import numpy as np
 import pytest
+
+keras = pytest.importorskip('keras')
+
+SEED = 123
+random.seed(SEED)
+np.random.seed(SEED)
+keras.utils.set_random_seed(SEED)
 
 
 def _require_vitis():
@@ -35,7 +46,8 @@ def _build_qkeras_mlp(qkeras, input_shape, in_features, hidden1, hidden2, out_fe
 
     model = Sequential(
         [
-            QActivation(q_in, name='input_quant', input_shape=input_shape),
+            keras.Input(shape=input_shape),
+            QActivation(q_in, name='input_quant'),
             QDense(hidden1, name='dense0', kernel_quantizer=q_w, bias_quantizer=q_b, bias_initializer='random_uniform'),
             QActivation(quantized_relu(bits, 0), name='act0'),
             QDense(hidden2, name='dense1', kernel_quantizer=q_w, bias_quantizer=q_b, bias_initializer='random_uniform'),
@@ -139,7 +151,8 @@ def test_aie_compile_x86_sim(tmp_path: Path, cfg: dict):
 
     aie_model.compile()
 
-    x = (np.random.random((cfg['batch'], 384)).astype('float32') * 2.0) - 1.0
+    rng = np.random.default_rng(SEED)
+    x = (rng.random((cfg['batch'], 384), dtype=np.float32) * 2.0) - 1.0
 
     y_ref = qmodel.predict(x, verbose=0)
     y_aie = aie_model.predict(x, simulator='x86')
@@ -169,7 +182,8 @@ def test_aie_compile_x86_sim_nd_input(tmp_path: Path, input_shape):
 
     qmodel = Sequential(
         [
-            QActivation(quantized_bits(bits, 3), name='input_quant', input_shape=input_shape),
+            keras.Input(shape=input_shape),
+            QActivation(quantized_bits(bits, 3), name='input_quant'),
             QDense(
                 N,
                 name='dense0',

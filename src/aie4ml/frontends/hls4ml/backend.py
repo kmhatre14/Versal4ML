@@ -14,7 +14,7 @@ from hls4ml.model.optimizer import layer_optimizer, model_optimizer
 from hls4ml.model.optimizer.optimizer import ModelOptimizerPass
 from hls4ml.writer import get_writer
 
-from ...device_catalog import load_device_catalog
+from ...device_catalog import PART_HELP, known_boards, lookup_device
 from ...ir import get_backend_context
 from ...model import AIEModel
 from ...system_plan import normalize_pl_config
@@ -175,19 +175,16 @@ class AIEBackend(Backend):
         return _FPGABackendHelper.convert_precision_string(precision)
 
     def _get_device_info(self, part):
-        catalog = load_device_catalog()
         if part is None:
-            available = ', '.join(sorted(catalog)) or '<none>'
-            raise ValueError(f'No AIE part specified. Available catalog entries: {available}.')
-        try:
-            return catalog[part]
-        except KeyError as exc:
-            available = ', '.join(sorted(catalog)) or '<none>'
-            raise ValueError(f'Unknown part "{part}". Available catalog entries: {available}.') from exc
+            raise ValueError(f'No AIE part specified. {PART_HELP.format(boards=known_boards())}')
+        entry = lookup_device(part)
+        if not entry:
+            raise ValueError(f'Unknown part "{part}". {PART_HELP.format(boards=known_boards())}')
+        return entry
 
     def create_initial_config(
         self,
-        part='xilinx_vek280_base_202520_1',
+        part='xilinx_vek280_base_202610_1',
         plio_width_bits=None,
         pl_clock_freq_mhz=None,
         pl_compute_clock_freq_mhz=None,
@@ -202,6 +199,8 @@ class AIEBackend(Backend):
         pl_memory='uram',
         enable_pl_timing=False,
         pl_data_mover_mode='benchmark',
+        optimize='resource',
+        max_tiles=None,
         shared_buffer_num_buffers=2,
         attention_vertical_keepout=True,
         dense_vertical_keepout=True,
@@ -235,7 +234,6 @@ class AIEBackend(Backend):
 
         plio_width = plio_width_bits if plio_width_bits is not None else _require('PLIOWidthBits')
         pl_freq = pl_clock_freq_mhz if pl_clock_freq_mhz is not None else _require('PLClockFreqMHz')
-        col_start_val = column_start if column_start is not None else _require('ColumnStart')
         row_start_val = row_start if row_start is not None else _require('RowStart')
         if 'MaxMemTileInPorts' not in device_info or 'MaxMemTileOutPorts' not in device_info:
             raise KeyError(f'Device catalog entry "{part}" missing MaxMemTile port limits.')
@@ -247,7 +245,7 @@ class AIEBackend(Backend):
                 'Generation': _require('Generation'),
                 'Columns': _require('Columns'),
                 'Rows': _require('Rows'),
-                'ColumnStart': col_start_val,
+                **({'ColumnStart': int(column_start)} if column_start is not None else {}),
                 'RowStart': row_start_val,
                 'SharedBufferNumBuffers': int(shared_buffer_num_buffers),
                 'AttentionVerticalKeepout': bool(attention_vertical_keepout),
@@ -267,6 +265,8 @@ class AIEBackend(Backend):
                 'MaxMemTileOutPorts': int(device_info['MaxMemTileOutPorts']),
                 'MaxMemTileMM2SChannels': int(device_info.get('MaxMemTileMM2SChannels', 6)),
                 'MaxMemTileS2MMChannels': int(device_info.get('MaxMemTileS2MMChannels', 6)),
+                'Optimize': optimize,
+                **({'MaxTiles': int(max_tiles)} if max_tiles is not None else {}),
                 **({'ComputeDtype': compute_dtype} if compute_dtype else {}),
                 **({'TraceIR': True} if trace_ir else {}),
             },
@@ -280,8 +280,8 @@ class AIEBackend(Backend):
         normalize_pl_config(config['AIEConfig'])
         return config
 
-    def build(self, model, make_target='all', env=None, log_to_stdout=True):
-        return self._aie_model(model).build(make_target=make_target, env=env, log_to_stdout=log_to_stdout)
+    def build(self, model, make_target='all', env=None, log_to_stdout=True, jobs=None):
+        return self._aie_model(model).build(make_target=make_target, env=env, log_to_stdout=log_to_stdout, jobs=jobs)
 
     @model_optimizer()
     def write_aie(self, model):

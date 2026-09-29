@@ -4,27 +4,32 @@ import math
 from dataclasses import dataclass
 from typing import Callable
 
+from ...errors import ConfigRefused
+from ...ir.graph import TENSOR_LAYOUTS
+from ..common_types import PORT_KIND_BUFFER, PORT_KINDS
+from .tensor_view import microtile_from_staging
+
 
 @dataclass(frozen=True)
 class ParallelismConfig:
     """Parallelism contract for any op variant.
 
-    cas_num    number of kernel chains partitioning the output / outer axis.
-    cas_length number of kernel columns partitioning the shared / inner axis.
+    contract   which axis cas_num partitions (same vocabulary as output_staging_contract):
+               'inner' -> the inner/feature axis; every tile keeps the full outer extent.
+               'outer' -> the outer/row axis; every tile keeps the full inner extent, so a
+                          tile's output stays whole and a consumer can take it directly.
+    cas_num    number of kernel chains partitioning that axis.
+    cas_length number of kernel columns partitioning the shared / reduction axis.
     """
 
     cas_num: int
     cas_length: int = 1
+    contract: str = 'inner'
 
 
-def parse_directives(directives) -> tuple[dict, dict, dict]:
-    """Return (io_route, input_contracts, parallel_cfg) from a directives dict."""
-    d = directives or {}
-    return (
-        dict(d.get('io_route', {})),
-        d.get('input_contracts', {}),
-        dict(d.get('parallelism', {}) or {}),
-    )
+def parse_directives(directives) -> tuple[dict, dict]:
+    """Return (io_route, parallel_cfg) from a directives dict."""
+    return dict(directives.get('io_route', {})), dict(directives.get('parallelism') or {})
 
 
 def extract_inner_outer(shape: tuple[int, ...]) -> tuple[int, int, int]:
@@ -40,6 +45,49 @@ def extract_inner_outer(shape: tuple[int, ...]) -> tuple[int, int, int]:
     last_outer = int(shape[-2]) if len(shape) >= 2 else 1
     outer_prefix = int(math.prod(shape[:-2])) if len(shape) > 2 else 1
     return full_inner, outer_prefix, last_outer
+
+
+def requested_layout(node) -> str:
+    """Return and validate the explicitly requested layout, or ``linear`` when omitted."""
+    layout = str(node.directives.get('layout', 'linear'))
+    if layout not in TENSOR_LAYOUTS:
+        raise ValueError(f'{node.name}: unknown layout {layout!r}; expected one of {sorted(TENSOR_LAYOUTS)}.')
+    return layout
+
+
+def requested_port_kind(node) -> str:
+    """The ADF port kind asked of this node's data ports (``buffer`` when omitted)."""
+    kind = str(node.directives.get('ports', PORT_KIND_BUFFER))
+    if kind not in PORT_KINDS:
+        raise ValueError(f'{node.name}: unknown ports directive {kind!r}; expected one of {sorted(PORT_KINDS)}.')
+    return kind
+
+
+def layout_variant_matches(node, layout: str) -> bool:
+    """Whether a layout variant may participate in selection.
+
+    With no directive all layouts participate, allowing ``plevel`` to express the preferred
+    implementation. An explicit layout remains an exact user constraint.
+    """
+    if 'layout' in node.directives:
+        return requested_layout(node) == layout
+    return True
+
+
+def inherited_microtile(node, input_contracts):
+    """The microtile a producer already wrote one of this node's inputs in, or None.
+
+    The tiling counterpart of find_tile_split's partition inheritance: adopting the producer's
+    shape is what makes the hand-off direct.
+    """
+    for tensor in node.inputs:
+        tc = input_contracts.get(tensor.name)
+        if tc is None or not tc.port_staging:
+            continue
+        microtile = microtile_from_staging(tc.port_staging[0])
+        if microtile is not None:
+            return microtile
+    return None
 
 
 def find_tile_split(
@@ -78,7 +126,7 @@ def find_tile_split(
         requested = len(ic.port_staging) if (ic is not None and ic.contract == contract) else None
 
     if require_match and requested is None:
-        raise ValueError(
+        raise ConfigRefused(
             f'{contract!r} contract requires a matching producer port count; '
             'ensure the producer op is resolved before this one.'
         )
@@ -99,7 +147,7 @@ def find_tile_split(
         if tile_bytes_fn(tile_size) <= bank_bytes:
             return int(cas_num), int(tile_size)
 
-    raise ValueError(
+    raise ConfigRefused(
         f'No legal {contract} parallelism: partition_size={partition_size} cannot be split '
         f'into cas_num<={max_rows} where tile fits {bank_bytes}B bank.'
     )
@@ -116,8 +164,13 @@ def build_io_views(
     tile_outer: int,
     tile_inner_raw: int,
     tile_outer_raw: int,
+    microtile=None,
 ) -> dict:
-    """Build io_views for all tensors sharing the same partition geometry."""
+    """Build io_views for all tensors sharing the same partition geometry.
+
+    `microtile` blocks every view it builds. Pass it when the op reads and writes the same
+    tiling; a kernel that differs per tensor builds those views itself.
+    """
     from .tensor_view import build_tensor_view
 
     views = {}
@@ -132,6 +185,7 @@ def build_io_views(
             full_outer=full_outer,
             tile_outer=tile_outer,
             tile_outer_raw=tile_outer_raw,
+            microtile=microtile,
         )
     for tensor in tensors_out:
         views[tensor.name] = build_tensor_view(
@@ -144,5 +198,6 @@ def build_io_views(
             full_outer=full_outer,
             tile_outer=tile_outer,
             tile_outer_raw=tile_outer_raw,
+            microtile=microtile,
         )
     return views

@@ -4,6 +4,8 @@ import copy
 import math
 from typing import Any, Dict, List
 
+from ...op_impls.common_types import PORT_KIND_STREAM
+from ...op_impls.utils import STORAGE_LAYOUT_LINEAR
 from .descriptors import rebase_descriptor_offset
 
 
@@ -109,7 +111,8 @@ def graph_input_port_descs(entry, ctx, port_base: int) -> Dict[int, Dict[str, An
     cut-in, whose writers are row bands built separately (row_band_writer_descs)."""
     consumer = entry.single_consumer()
     inst = ctx.ir.execution.get(consumer.node.name)
-    consumer_ports = consumer.selected_ports(inst.ports.inputs[consumer.tensor].count)
+    binding = inst.ports.inputs[consumer.tensor]
+    consumer_ports = consumer.selected_ports(binding.count)
     count = len(consumer_ports)
     rebalanced = _row_complete_cut_in(ctx, entry.logical_tensor) and int(entry.producer_port_count) != count
     if count != int(entry.producer_port_count) and not rebalanced:
@@ -124,7 +127,18 @@ def graph_input_port_descs(entry, ctx, port_base: int) -> Dict[int, Dict[str, An
             consumer.node, inst.config, consumer.tensor, int(port), None, None
         )
         rebase_descriptor_offset(descs[graph_port], consumer.offset_base)
+        if binding.kind == PORT_KIND_STREAM:
+            require_linear_stream_staging(entry.logical_tensor, descs[graph_port])
     return descs
+
+
+def require_linear_stream_staging(tensor: str, desc: Dict[str, Any]) -> None:
+    """A PLIO carries the tensor in linear order, so a stream endpoint on the boundary must too."""
+    if desc.get('storage_layout') != STORAGE_LAYOUT_LINEAR:
+        raise RuntimeError(
+            f'{tensor}: a stream port on the graph boundary must stage in linear order, '
+            f'got {desc.get("storage_layout")!r}.'
+        )
 
 
 def graph_input_full_descriptor(entry, ctx) -> Dict[str, Any]:
@@ -133,36 +147,70 @@ def graph_input_full_descriptor(entry, ctx) -> Dict[str, Any]:
     port = int(consumer.selected_ports(inst.ports.inputs[consumer.tensor].count)[0])
     base = inst.variant.describe_input_staging(consumer.node, inst.config, consumer.tensor, port, None, None)
     rebase_descriptor_offset(base, consumer.offset_base)
+    return host_visible_input_staging(base, offset=[0 for _ in base['io_tiling_dimension']])
+
+
+def host_visible_input_staging(base: Dict[str, Any], *, stream: bool = False, offset=None) -> Dict[str, Any]:
+    """Host-visible descriptor of one graph-input port.
+
+    A DMA-fed buffer receives only the logical elements (`io_tiling_dimension`) and the DMA
+    scatters them; a stream port receives the whole padded port tile, so its transfer shape
+    is the staging `tiling_dimension`. `logical_origin` says where that window starts in the
+    tensor, and travels unchanged: transport never recomputes where a port's data lives. A port
+    that frames each inference in whole transfer units declares `transfer_bytes`, which travels too.
+    """
     io_tile = list(base['io_tiling_dimension'])
-    return {
+    desc = {
         'access': 'write',
+        'storage_layout': STORAGE_LAYOUT_LINEAR,
         'buffer_dimension': list(base['buffer_dimension']),
-        'tiling_dimension': list(io_tile),
+        'tiling_dimension': list(base['tiling_dimension']) if stream else list(io_tile),
         'io_tiling_dimension': list(io_tile),
         'io_boundary_dimension': list(base['io_boundary_dimension']),
-        'offset': [0 for _ in io_tile],
+        'offset': host_offsets(base) if offset is None else list(offset),
+        'logical_origin': list(base['logical_origin']),
         'slice_dimension': int(base['slice_dimension']),
         'inner_dimension': int(base['inner_dimension']),
         'outer_dimension': int(base['outer_dimension']),
     }
+    if 'transfer_bytes' in base:
+        desc['transfer_bytes'] = int(base['transfer_bytes'])
+    return desc
 
 
-def graph_input_writer_port_descs(read_descs: Dict[int, Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
-    out: Dict[int, Dict[str, Any]] = {}
-    for port, base in read_descs.items():
-        io_tile = list(base['io_tiling_dimension'])
-        out[int(port)] = {
-            'access': 'write',
-            'buffer_dimension': list(base['buffer_dimension']),
-            'tiling_dimension': list(io_tile),
-            'io_tiling_dimension': list(io_tile),
-            'io_boundary_dimension': list(base['io_boundary_dimension']),
-            'offset': list(base['offset']),
-            'slice_dimension': int(base['slice_dimension']),
-            'inner_dimension': int(base['inner_dimension']),
-            'outer_dimension': int(base['outer_dimension']),
-        }
+def host_offsets(desc: Dict[str, Any]) -> List[int]:
+    """Where a port sits among its peers, in logical units: the coordinate memtile sharding groups
+    ports by. Where its data lands in the tensor is `logical_origin`, which its op publishes.
+    """
+    offsets = [int(x) for x in desc['offset']]
+    io_tile = [int(x) for x in desc['io_tiling_dimension']]
+    traversal = list(desc.get('tile_traversal', ()))
+
+    out: List[int] = []
+    for dim, offset in enumerate(offsets):
+        if offset == 0:
+            out.append(0)
+            continue
+        slice_extent = None
+        for item in traversal:
+            if int(item.get('dimension', -1)) != dim:
+                continue
+            stride = int(item.get('stride', 0))
+            wrap = int(item.get('wrap', 0))
+            if stride > 0 and wrap > 0:
+                slice_extent = stride * wrap
+                break
+        if slice_extent and offset % slice_extent == 0:
+            out.append((offset // slice_extent) * int(io_tile[dim]))
+        else:
+            out.append(offset)
     return out
+
+
+def graph_input_writer_port_descs(
+    read_descs: Dict[int, Dict[str, Any]], *, stream: bool = False
+) -> Dict[int, Dict[str, Any]]:
+    return {int(port): host_visible_input_staging(base, stream=stream) for port, base in read_descs.items()}
 
 
 def graph_input_unit_box(descs: Dict[int, Dict[str, Any]], ports: List[int]):

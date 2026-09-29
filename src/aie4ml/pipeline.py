@@ -1,6 +1,7 @@
 """Core AIE compiler pipeline definition."""
 
 from .passes import (
+    ChooseParallelism,
     ClassifyTransportEntries,
     CollectMemoryEntries,
     CompactBufferRank,
@@ -15,7 +16,9 @@ from .passes import (
     FoldViewOps,
     ForceFloatMode,
     FuseActivationCasts,
+    FusePool,
     LegalizeFanoutEntries,
+    LegalizeLayouts,
     LegalizeMemtilePortLimits,
     MaterializeConcatBuffers,
     MaterializeMemoryPlan,
@@ -23,6 +26,7 @@ from .passes import (
     PlaceKernels,
     PlaceSharedBuffers,
     Resolve,
+    VerifyPhysicalPlan,
 )
 
 HLS4ML_FLOW_SPEC = (
@@ -33,9 +37,13 @@ HLS4ML_FLOW_SPEC = (
     ('fold_bias', FoldBias),
     ('fold_scale', FoldScale),
     ('fuse', FuseActivationCasts),
+    ('fuse_pool', FusePool),
+    ('fuse_pooled', FuseActivationCasts),  # a ReLU after a fused pool: max and ReLU commute
     ('fold_views', FoldViewOps),
+    ('choose_parallelism', ChooseParallelism),  # AIEConfig Optimize
     ('pl_excise', ExcisePLNodes),
     ('resolve', Resolve),
+    ('legalize_layouts', LegalizeLayouts),
     ('pack', PackKernelArtifacts),
     ('materialize_concat', MaterializeConcatBuffers),
     ('memory_collect', CollectMemoryEntries),
@@ -45,6 +53,7 @@ HLS4ML_FLOW_SPEC = (
     ('memtile_legalize', LegalizeMemtilePortLimits),
     ('memory_plan', MaterializeMemoryPlan),
     ('compact_batch', CompactBufferRank),
+    ('verify_physical', VerifyPhysicalPlan),
     ('place_shared_buffers', PlaceSharedBuffers),
 )
 

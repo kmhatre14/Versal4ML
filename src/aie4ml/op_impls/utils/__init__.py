@@ -1,6 +1,12 @@
 from .math import align_up, ceildiv, require_power_of_two
+from .spatial import SpatialAccess2D, build_padded_spatial_view, shared_consumer_spatial_access
 from .tensor_view import (
+    STORAGE_LAYOUT_INNER_BLOCKED,
+    STORAGE_LAYOUT_LINEAR,
+    STORAGE_LAYOUT_MICROTILED,
+    STORAGE_LAYOUTS,
     AxisPlan,
+    MicrotileShape,
     TensorView,
     build_staging_descriptor,
     build_tensor_view,
@@ -10,12 +16,31 @@ from .tensor_view import (
     make_staging_descriptor,
     map_view_axis,
     ordered_view_shape,
+    staging_tile_shape,
 )
-from .tiling import ParallelismConfig, build_io_views, extract_inner_outer, find_tile_split, parse_directives
+from .tiling import (
+    ParallelismConfig,
+    build_io_views,
+    extract_inner_outer,
+    find_tile_split,
+    inherited_microtile,
+    layout_variant_matches,
+    parse_directives,
+    requested_layout,
+    requested_port_kind,
+)
 
 __all__ = [
+    'SpatialAccess2D',
+    'build_padded_spatial_view',
+    'shared_consumer_spatial_access',
     'AxisPlan',
+    'MicrotileShape',
     'ParallelismConfig',
+    'STORAGE_LAYOUT_INNER_BLOCKED',
+    'STORAGE_LAYOUT_LINEAR',
+    'STORAGE_LAYOUT_MICROTILED',
+    'STORAGE_LAYOUTS',
     'TensorView',
     'align_up',
     'build_io_views',
@@ -23,13 +48,18 @@ __all__ = [
     'build_tensor_view',
     'build_tensor_view_from_staging',
     'canonical_buffer_axes',
-    'describe_partition_staging',
     'ceildiv',
+    'describe_partition_staging',
+    'extract_inner_outer',
     'find_tile_split',
+    'inherited_microtile',
+    'layout_variant_matches',
     'make_staging_descriptor',
     'map_view_axis',
     'ordered_view_shape',
     'parse_directives',
     'require_power_of_two',
-    'extract_inner_outer',
+    'requested_layout',
+    'requested_port_kind',
+    'staging_tile_shape',
 ]

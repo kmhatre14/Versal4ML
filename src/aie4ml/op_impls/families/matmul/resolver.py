@@ -4,29 +4,39 @@ import math
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from ....aie_types import AIEDataType, FloatIntent, legality_format
+import numpy as np
+
+from ....aie_types import AIEDataType, legality_format
+from ....errors import ConfigRefused
 from ....ir import input_role, input_tensor_for_role
+from ....ir.graph import STAGING_CONTRACTS
 from ...family_registry import FamilyResolver, family_resolver
-from ...registry import get_op_impl_registry
-from ...utils import TensorView, align_up, build_tensor_view, ceildiv
-from ...utils.io import view_layout, view_shape
-from ...utils.precision import (
-    element_bytes,
-    infer_accumulator_tag,
-    resolve_exact_storage_dtype,
-    to_quant_intent,
-)
+from ...utils import MicrotileShape, TensorView, align_up, build_tensor_view, ceildiv
+from ...utils.io import view_shape
+from ...utils.precision import element_bytes, resolve_operand_precision
+from .common import MICROTILE_OPTIONS, select_generation_key
 from .config import MatmulMicrotileConfig
 
 
 @dataclass(frozen=True)
 class MatmulTiling:
+    """Resolved grid + per-tile extents.
+
+    `contract` names which axis `cas_num` partitions
+      'inner'  cas_num splits the output features N; every tile sees the full outer (M) extent.
+      'outer'  cas_num splits the outer (M) rows; every tile sees the full N.
+    `cas_length` splits the reduction K under both.
+    """
+
     cas_num: int
     cas_length: int
     tile_inner_lhs_raw: int
     tile_inner_lhs: int
     tile_inner_rhs_raw: int
     tile_inner_rhs: int
+    contract: str = 'inner'
+    tile_outer: int = 0
+    tile_outer_raw: int = 0
 
 
 def _bank_capacity_bytes(device: Any) -> int:
@@ -40,17 +50,20 @@ def _tile_bank_usage(
     *,
     op_type: str,
     device: Any,
-    full_outer: int,
+    outer_extent: int,
     tile_inner_lhs: int,
     tile_inner_rhs: int,
     lhs_bytes: int,
     rhs_bytes: int,
     output_bytes: int,
 ) -> Dict[str, int]:
-    lhs_tile_bytes = int(full_outer) * int(tile_inner_lhs) * max(1, int(lhs_bytes))
+    # Contract-agnostic: everything is expressed in per-tile extents, so 'inner'
+    # (outer_extent=M, tile_inner_rhs=N/cas_num) and 'outer' (outer_extent=M/cas_num,
+    # tile_inner_rhs=N) both fall out of the same formula.
+    lhs_tile_bytes = int(outer_extent) * int(tile_inner_lhs) * max(1, int(lhs_bytes))
     rhs_tile_bytes = int(tile_inner_lhs) * int(tile_inner_rhs) * max(1, int(rhs_bytes))
     rhs_tile_bytes += _MATMUL_RHS_STACK_BYTES if op_type == 'matmul' else 0
-    output_tile_bytes = int(full_outer) * int(tile_inner_rhs) * max(1, int(output_bytes))
+    output_tile_bytes = int(outer_extent) * int(tile_inner_rhs) * max(1, int(output_bytes))
     return {
         'lhs_tile_bytes': lhs_tile_bytes,
         'rhs_tile_bytes': rhs_tile_bytes,
@@ -60,145 +73,50 @@ def _tile_bank_usage(
     }
 
 
-def _supported_microtile_options(op_type: str, generation: str, lhs_dtype, rhs_dtype):
-    return get_op_impl_registry().supported_microtilings(
-        op_type, generation, (legality_format(lhs_dtype.format), legality_format(rhs_dtype.format))
-    )
+def _supported_microtile_options(generation: str, lhs_dtype, rhs_dtype):
+    key = (legality_format(lhs_dtype.format), legality_format(rhs_dtype.format))
+    return list(MICROTILE_OPTIONS.get(select_generation_key(generation), {}).get(key, []))
 
 
-def _resolve_tile_cfg(node, device, lhs_dtype, rhs_dtype) -> MatmulMicrotileConfig:
-    microtiling_cfg = node.directives.get('microtiling', {}) or {}
-    raw = {
-        key: int(microtiling_cfg[key]) if key in microtiling_cfg else 0
-        for key in ('microtile_m', 'microtile_n', 'microtile_k')
-    }
-    options = _supported_microtile_options(node.op_type, device.generation, lhs_dtype, rhs_dtype)
+def _resolve_tile_cfg(node, device, lhs_dtype, rhs_dtype, required_lhs_microtile=None) -> MatmulMicrotileConfig:
+    microtiling_cfg = node.directives.get('microtiling')
+    if microtiling_cfg is not None and len(microtiling_cfg) != 3:
+        raise ValueError(f'{node.name}: microtiling needs microtile_m, microtile_k and microtile_n.')
+    options = _supported_microtile_options(device.generation, lhs_dtype, rhs_dtype)
     if not options:
         raise ValueError(
             f'{node.name}: no supported tile configs are registered for Generation={device.generation} and '
             f'(input={lhs_dtype.format!r}, weight={rhs_dtype.format!r}).'
         )
 
-    user_specified = (raw['microtile_m'] > 0) and (raw['microtile_k'] > 0) and (raw['microtile_n'] > 0)
-    if user_specified:
-        candidate = (raw['microtile_m'], raw['microtile_k'], raw['microtile_n'])
+    if microtiling_cfg is not None:
+        candidate = tuple(microtiling_cfg[key] for key in ('microtile_m', 'microtile_k', 'microtile_n'))
         if candidate not in options:
             raise ValueError(
                 f'{node.name}: microtiling {candidate} not supported for Generation={device.generation} and '
                 f'(input={lhs_dtype.format!r}, weight={rhs_dtype.format!r}). Allowed: {options}'
             )
+        if required_lhs_microtile is not None and candidate[:2] != (
+            int(required_lhs_microtile.outer),
+            int(required_lhs_microtile.inner),
+        ):
+            raise ConfigRefused(
+                f'{node.name}: microtiling {candidate} does not match the producer output microtile '
+                f'({required_lhs_microtile.outer}, {required_lhs_microtile.inner}).'
+            )
         return MatmulMicrotileConfig(microtile_m=candidate[0], microtile_k=candidate[1], microtile_n=candidate[2])
+
+    if required_lhs_microtile is not None:
+        required = (int(required_lhs_microtile.outer), int(required_lhs_microtile.inner))
+        options = [option for option in options if option[:2] == required]
+        if not options:
+            raise ConfigRefused(
+                f'{node.name}: no supported microtiling accepts producer output microtile {required} for '
+                f'Generation={device.generation}.'
+            )
 
     default_m, default_k, default_n = options[0]
     return MatmulMicrotileConfig(microtile_m=default_m, microtile_k=default_k, microtile_n=default_n)
-
-
-def _resolve_numeric(node, device) -> Dict[str, AIEDataType]:
-    lhs_tensor = input_tensor_for_role(node, 'lhs')
-    rhs_tensor = input_tensor_for_role(node, 'rhs')
-    out_tensor = node.outputs[0]
-    if any(t.precision is None for t in (lhs_tensor, rhs_tensor, out_tensor)):
-        raise ValueError(f'{node.name}: missing precision metadata for {node.op_type}.')
-
-    resolved = {
-        'lhs': resolve_exact_storage_dtype(lhs_tensor.precision, namespace='lhs', layer_name=node.name),
-        'rhs': resolve_exact_storage_dtype(rhs_tensor.precision, namespace='rhs', layer_name=node.name),
-        'output': resolve_exact_storage_dtype(out_tensor.precision, namespace='output', layer_name=node.name),
-    }
-
-    if isinstance(lhs_tensor.precision, FloatIntent):
-        if not all(isinstance(t.precision, FloatIntent) for t in (lhs_tensor, rhs_tensor, out_tensor)):
-            raise ValueError(f'{node.name}: float {node.op_type} requires lhs/rhs/output to share float precision.')
-        resolved['acc'] = AIEDataType(format='accfloat', frac=0)
-        return resolved
-
-    lhs_intent = to_quant_intent(lhs_tensor.precision)
-    rhs_intent = to_quant_intent(rhs_tensor.precision)
-
-    if int(resolved['lhs'].width) <= 8 and int(resolved['rhs'].width) > 8:
-        raise RuntimeError(
-            f'{node.name}: unsupported int8 x int16 precision mix for AIE implementations; '
-            'no implementation variant available.'
-        )
-
-    acc_tag = infer_accumulator_tag(device, resolved['lhs'], resolved['rhs'], None)
-    acc_width = {'acc32': 32, 'acc48': 48, 'acc64': 64}[acc_tag]
-    resolved['acc'] = AIEDataType(
-        format=f'int{acc_width}',
-        frac=int(lhs_intent.frac + rhs_intent.frac),
-    )
-    return resolved
-
-
-def _resolve_bias_dtype(node, precision: Dict[str, AIEDataType]) -> AIEDataType:
-    """Resolve the bias accumulator dtype for dense-family ops."""
-    is_float = precision['acc'].format == 'accfloat'
-    if is_float:
-        return AIEDataType(format='float32', frac=0)
-    bias_tensor = next((t for t in node.inputs if t.is_parameter and input_role(node, t.name) == 'bias'), None)
-    frac = int(precision['lhs'].frac) + int(precision['rhs'].frac)
-    if bias_tensor is not None and bias_tensor.precision is not None:
-        bias_intent = to_quant_intent(bias_tensor.precision)
-        return AIEDataType(format='int32', frac=frac, rounding=bias_intent.rounding, saturation=bias_intent.saturation)
-    return AIEDataType(format='int32', frac=frac)
-
-
-def _resolve_output_scale_shift(node, *, is_float: bool) -> int:
-    trait = node.traits.get('output_scale')
-    if trait is None:
-        return 0
-    scale = float(trait.data['scale'])
-    if is_float:
-        raise NotImplementedError(f'{node.name}: fused output scaling is not implemented for float MatMul-family ops.')
-    if scale <= 0.0 or scale > 1.0:
-        raise ValueError(f'{node.name}: fused output scale must be in the range (0, 1], got {scale}.')
-    shift = int(round(-math.log2(scale)))
-    if not math.isclose(scale, math.ldexp(1.0, -shift), rel_tol=0.0, abs_tol=1e-12):
-        raise NotImplementedError(
-            f'{node.name}: fused output scale {scale} is not a power of two; '
-            'fixed-point multiplier scaling is not implemented.'
-        )
-    return shift
-
-
-def _producer_buffer_extents(tensor, input_contracts) -> Dict[int, int]:
-    """Padded extent, per logical axis, of the buffer the tensor's producer allocates.
-
-    A port-split input reads its producer's buffer, whose size is the *producer's*
-    padded view -- not this node's. Returns {} when no producer contract was
-    propagated (graph input, or a producer whose staging is a pure view): the buffer
-    is then sized by this node's own padded view, so padding the axis is safe.
-
-    A producer describes only two axes (its own inner = last logical axis, outer =
-    second-to-last), so only those are reported.
-    """
-    contract = (input_contracts or {}).get(tensor.name)
-    staging = getattr(contract, 'port_staging', None) if contract is not None else None
-    desc = staging[0] if staging else None
-    if not desc or 'buffer_dimension' not in desc:
-        return {}
-    dims = [int(x) for x in desc['buffer_dimension']]
-    rank = len(tuple(tensor.shape))
-    extents: Dict[int, int] = {}
-    for axis, key in ((rank - 1, 'inner_dimension'), (rank - 2, 'outer_dimension')):
-        buffer_axis = int(desc.get(key, -1))
-        if axis >= 0 and 0 <= buffer_axis < len(dims):
-            extents[axis] = dims[buffer_axis]
-    return extents
-
-
-def _shared_axis_extent(node, tensor, input_contracts, view_axis: int) -> Optional[int]:
-    """Producer-side extent of the buffer axis this node's view axis `view_axis` reads."""
-    extents = _producer_buffer_extents(tensor, input_contracts)
-    if not extents:
-        return None
-    rank = len(tuple(tensor.shape))
-    index = rank + view_axis if view_axis < 0 else view_axis
-    if not 0 <= index < rank:
-        return None
-    perm = view_layout(node, tensor, 'inputs').get('perm')
-    logical_axis = int(perm[index]) if perm is not None else index
-    return extents.get(logical_axis)
 
 
 def _parallelism_candidate(
@@ -215,33 +133,28 @@ def _parallelism_candidate(
     full_outer: int,
     cas_num: int,
     cas_length: int,
-    inner_lhs_extents: frozenset = frozenset(),
-    inner_rhs_extents: frozenset = frozenset(),
+    outer_granularity: int,
+    contract: str = 'inner',
 ) -> Optional[MatmulTiling]:
-    tile_inner_rhs_raw = (out_shape + cas_num - 1) // cas_num if cas_num else out_shape
+    row_wise = contract == 'outer'
+    tile_inner_rhs_raw = out_shape if row_wise else ((out_shape + cas_num - 1) // cas_num if cas_num else out_shape)
     tile_inner_lhs_raw = (in_shape + cas_length - 1) // cas_length if cas_length else in_shape
+    tile_outer_raw = ((full_outer + cas_num - 1) // cas_num if cas_num else full_outer) if row_wise else full_outer
 
     if tile_inner_lhs_raw * lhs_bytes % 4 != 0:
         return None
 
     tile_inner_rhs = align_up(tile_inner_rhs_raw, rhs_align)
     tile_inner_lhs = align_up(tile_inner_lhs_raw, lhs_align)
-
-    # Port p of a split axis is addressed at p * tile_inner using the *aligned* slice as
-    # its stride, so the ports span cas * tile_inner. On an axis whose buffer belongs to
-    # a producer, that must land exactly on the producer's buffer: a raw slice that pads
-    # up (e.g. in_shape=224, cas=4 -> 56 pads to 64) makes the last port read past the
-    # end of the buffer (aiecompiler 77-23426). Reject those splits so the search falls
-    # back to one that tiles the axis exactly.
-    if any(tile_inner_lhs * cas_length != extent for extent in inner_lhs_extents):
-        return None
-    if any(tile_inner_rhs * cas_num != extent for extent in inner_rhs_extents):
+    tile_outer = align_up(tile_outer_raw, outer_granularity) if row_wise else full_outer
+    if row_wise and tile_outer * cas_num > full_outer:
+        # Padding a row-slice past the real M would compute rows that do not exist.
         return None
 
     bank_usage = _tile_bank_usage(
         op_type=op_type,
         device=device,
-        full_outer=full_outer,
+        outer_extent=tile_outer,
         tile_inner_lhs=tile_inner_lhs,
         tile_inner_rhs=tile_inner_rhs,
         lhs_bytes=lhs_bytes,
@@ -258,33 +171,71 @@ def _parallelism_candidate(
         tile_inner_lhs=int(tile_inner_lhs),
         tile_inner_rhs_raw=int(tile_inner_rhs_raw),
         tile_inner_rhs=int(tile_inner_rhs),
+        contract=str(contract),
+        tile_outer=int(tile_outer),
+        tile_outer_raw=int(tile_outer_raw),
     )
 
 
+def _partition_ranges(node, device, microtiling: MatmulMicrotileConfig, contract: str) -> tuple[range, range]:
+    """The cas_num and cas_length the tiling search tries: no more than the device's rows and columns, and no more
+    chains or cascade stages than the partitioned extent holds aligned tiles or a memory tile has ports."""
+    lhs_shape = view_shape(node, input_tensor_for_role(node, 'lhs'), 'inputs')
+    in_shape = int(lhs_shape[-1])
+    out_shape = int(view_shape(node, node.outputs[0], 'outputs')[-1])
+    outer_granularity = 2 * microtiling.microtile_m
+    last_outer = int(lhs_shape[-2]) if len(lhs_shape) > 1 else 1
+    full_outer = int(math.prod(lhs_shape[:-1])) // max(1, last_outer) * align_up(last_outer, outer_granularity)
+    # cas_num partitions N under 'inner' but the outer (M) rows under 'outer', so the
+    # upper bound comes from whichever axis it slices.
+    partitioned_extent, partition_align = (
+        (full_outer, outer_granularity) if contract == 'outer' else (out_shape, 2 * microtiling.microtile_n)
+    )
+    max_chains = min(
+        max(1, int(device.rows) - int(device.row_start)),
+        max(max(1, int(device.max_mem_out_ports)), ceildiv(partitioned_extent, partition_align)),
+    )
+    max_lengths = min(
+        max(1, int(device.columns) - int(device.column_start)),
+        max(max(1, int(device.max_mem_in_ports)), ceildiv(in_shape, 2 * microtiling.microtile_k)),
+    )
+    return range(1, max_chains + 1), range(1, max_lengths + 1)
+
+
+def matmul_parallelism_candidates(node, device) -> tuple[Dict[str, Any], ...]:
+    """Every (contract, cas_num, cas_length) the tiling search would try under any microtile the precision allows;
+    whether one fits is the tiling's to decide."""
+    precision, _ = resolve_operand_precision(node, device)
+    rank = len(view_shape(node, input_tensor_for_role(node, 'lhs'), 'inputs'))
+    contracts = sorted(STAGING_CONTRACTS) if rank <= 2 else ['inner']  # rows of a rank-3 input span its leading axes
+    found = set()
+    for m, k, n in _supported_microtile_options(device.generation, precision['lhs'], precision['rhs']):
+        microtiling = MatmulMicrotileConfig(microtile_m=m, microtile_k=k, microtile_n=n)
+        for contract in contracts:
+            chains, lengths = _partition_ranges(node, device, microtiling, contract)
+            found |= {(contract, cas_num, cas_length) for cas_num in chains for cas_length in lengths}
+    return tuple({'contract': c, 'cas_num': n, 'cas_length': k} for c, n, k in sorted(found))
+
+
 def _resolve_parallelism(
-    node, device, microtiling: MatmulMicrotileConfig, precision: Dict[str, AIEDataType], directives=None
+    node,
+    device,
+    microtiling: MatmulMicrotileConfig,
+    precision: Dict[str, AIEDataType],
+    contract: str,
+    parallel_cfg: Dict[str, Any],
 ) -> MatmulTiling:
     lhs_tensor = input_tensor_for_role(node, 'lhs')
     rhs_tensor = input_tensor_for_role(node, 'rhs')
     lhs_shape = view_shape(node, lhs_tensor, 'inputs')
     in_shape = lhs_shape[-1]
     out_shape = view_shape(node, node.outputs[0], 'outputs')[-1]
-    parallel_cfg = node.directives.get('parallelism', {}) or {}
-
-    # Extents of the producer-owned buffers the split axes read (see _parallelism_candidate).
-    # K is the LHS inner axis and, for a runtime RHS, also the RHS outer axis; N is the
-    # runtime RHS inner axis. A parameter RHS is packed per core, so it owns no buffer.
-    contracts = (directives or {}).get('input_contracts', {})
-    inner_lhs_extents = {_shared_axis_extent(node, lhs_tensor, contracts, -1)}
-    inner_rhs_extents = set()
-    if not rhs_tensor.is_parameter:
-        inner_lhs_extents.add(_shared_axis_extent(node, rhs_tensor, contracts, -2))
-        inner_rhs_extents.add(_shared_axis_extent(node, rhs_tensor, contracts, -1))
-    inner_lhs_extents = frozenset(x for x in inner_lhs_extents if x)
-    inner_rhs_extents = frozenset(x for x in inner_rhs_extents if x)
-    user_num_chains = parallel_cfg.get('cas_num')
-    user_cas_length = parallel_cfg.get('cas_length')
-    target_parallel_factor = parallel_cfg.get('parallel_factor')
+    cas_num, cas_length = int(parallel_cfg.get('cas_num', 1)), int(parallel_cfg.get('cas_length', 1))
+    if contract == 'outer' and len(lhs_shape) > 2:
+        raise ConfigRefused(
+            f"{node.name}: its rank-{len(lhs_shape)} input cannot be split by rows (contract 'outer'): the rows span "
+            'its leading axes.'
+        )
 
     lhs_bytes = element_bytes(precision['lhs'])
     rhs_bytes = element_bytes(precision['rhs'])
@@ -299,112 +250,41 @@ def _resolve_parallelism(
     padded_last_outer = align_up(last_outer, outer_granularity)
     full_outer = (outer_extent // max(1, last_outer)) * padded_last_outer
 
-    def _candidate(cas_num, cas_length):
-        return _parallelism_candidate(
-            op_type=node.op_type,
-            device=device,
-            in_shape=int(in_shape),
-            out_shape=int(out_shape),
-            lhs_align=int(lhs_align),
-            rhs_align=int(rhs_align),
-            lhs_bytes=int(lhs_bytes),
-            rhs_bytes=int(rhs_bytes),
-            output_bytes=int(output_bytes),
-            full_outer=int(full_outer),
-            cas_num=int(cas_num),
-            cas_length=int(cas_length),
-            inner_lhs_extents=inner_lhs_extents,
-            inner_rhs_extents=inner_rhs_extents,
+    tiling = _parallelism_candidate(
+        op_type=node.op_type,
+        device=device,
+        in_shape=int(in_shape),
+        out_shape=int(out_shape),
+        lhs_align=int(lhs_align),
+        rhs_align=int(rhs_align),
+        lhs_bytes=int(lhs_bytes),
+        rhs_bytes=int(rhs_bytes),
+        output_bytes=int(output_bytes),
+        full_outer=int(full_outer),
+        cas_num=int(cas_num),
+        cas_length=int(cas_length),
+        outer_granularity=int(outer_granularity),
+        contract=contract,
+    )
+    if tiling is None:
+        raise ConfigRefused(
+            f'{node.name}: cas_num={cas_num} x cas_length={cas_length} does not tile it under the {contract!r} '
+            'contract: a slice would end mid-word, or a tile would overflow a memory bank.'
         )
-
-    if user_num_chains and user_cas_length:
-        tiling = _candidate(user_num_chains, user_cas_length)
-        if tiling is None:
-            raise ValueError(f'{node.name}: user-provided parallelism overrides are invalid.')
-        return tiling
-
-    max_chain_candidates = min(
-        max(1, int(device.rows)),
-        max(max(1, int(getattr(device, 'max_mem_out_ports', 0) or 0)), ceildiv(int(out_shape), max(1, rhs_align))),
-    )
-    max_cas_candidates = min(
-        max(1, int(device.columns)),
-        max(max(1, int(getattr(device, 'max_mem_in_ports', 0) or 0)), ceildiv(int(in_shape), max(1, lhs_align))),
-    )
-    chain_candidates = [int(user_num_chains)] if user_num_chains else list(range(1, max_chain_candidates + 1))
-    cas_candidates = [int(user_cas_length)] if user_cas_length else list(range(1, max_cas_candidates + 1))
-
-    best: Optional[tuple] = None
-    for cas_length in cas_candidates:
-        for cas_num in chain_candidates:
-            tiling = _candidate(cas_num, cas_length)
-            if tiling is None:
-                continue
-
-            parallel_factor = tiling.cas_num * tiling.cas_length
-            bank_usage = _tile_bank_usage(
-                op_type=node.op_type,
-                device=device,
-                full_outer=int(full_outer),
-                tile_inner_lhs=tiling.tile_inner_lhs,
-                tile_inner_rhs=tiling.tile_inner_rhs,
-                lhs_bytes=int(lhs_bytes),
-                rhs_bytes=int(rhs_bytes),
-                output_bytes=int(output_bytes),
-            )
-            utilization_penalty = abs(
-                1.0 - float(bank_usage['max_bank_tile_bytes']) / max(1.0, float(bank_usage['bank_capacity_bytes']))
-            )
-            shape_penalty = max(
-                0.0,
-                (float(tiling.tile_inner_rhs) - float(tiling.tile_inner_lhs)) / max(1.0, float(tiling.tile_inner_lhs)),
-            )
-            padding_waste = (
-                tiling.tile_inner_lhs * tiling.cas_length
-                - int(in_shape)
-                + tiling.tile_inner_rhs * tiling.cas_num
-                - int(out_shape)
-            )
-            if target_parallel_factor is not None:
-                target_parallel_factor = int(target_parallel_factor)
-                score = (
-                    int(parallel_factor != target_parallel_factor),
-                    abs(parallel_factor - target_parallel_factor),
-                    tiling.cas_length,
-                    shape_penalty,
-                    padding_waste,
-                    utilization_penalty,
-                )
-            else:
-                score = (
-                    parallel_factor,
-                    tiling.cas_length,
-                    shape_penalty,
-                    padding_waste,
-                    utilization_penalty,
-                )
-
-            if best is None or score < best[0]:
-                best = (score, tiling)
-
-    if best is None:
-        detail = ''
-        if inner_lhs_extents or inner_rhs_extents:
-            detail = (
-                f' Every split that fits a bank pads its per-port slice past the producer buffer '
-                f'(K must be tiled exactly into {sorted(inner_lhs_extents) or "-"}, '
-                f'N into {sorted(inner_rhs_extents) or "-"}, in slices aligned to '
-                f'{lhs_align}/{rhs_align}). Pad the shared axis up to a length whose split is '
-                'aligned, or re-stage the producer.'
-            )
-        raise ValueError(f'{node.name}: no valid parallelism fits tile memory.{detail}')
-    return best[1]
+    return tiling
 
 
 def _build_matmul_io_views(node, microtiling: MatmulMicrotileConfig, tiling: MatmulTiling) -> Dict[str, TensorView]:
+    # 'outer' slices the rows across cas_num tiles and keeps N whole, so the output's inner
+    # extent is one tile's N (not cas_num of them) and lhs/output carry a per-tile row slice.
+    row_wise = tiling.contract == 'outer'
     full_inner_lhs = tiling.tile_inner_lhs * tiling.cas_length
-    full_inner_out = tiling.tile_inner_rhs * tiling.cas_num
+    full_inner_out = tiling.tile_inner_rhs if row_wise else tiling.tile_inner_rhs * tiling.cas_num
     outer_granularity = 2 * microtiling.microtile_m
+
+    lhs_microtile = MicrotileShape(outer=int(microtiling.microtile_m), inner=int(microtiling.microtile_k))
+    rhs_microtile = MicrotileShape(outer=int(microtiling.microtile_k), inner=int(microtiling.microtile_n))
+    out_microtile = MicrotileShape(outer=int(microtiling.microtile_m), inner=int(microtiling.microtile_n))
 
     shapes: Dict[str, TensorView] = {}
 
@@ -422,6 +302,9 @@ def _build_matmul_io_views(node, microtiling: MatmulMicrotileConfig, tiling: Mat
                 tile_inner=tiling.tile_inner_lhs,
                 tile_inner_raw=tiling.tile_inner_lhs_raw,
                 full_outer=align_up(last_outer, outer_granularity),
+                tile_outer=tiling.tile_outer if row_wise else None,
+                tile_outer_raw=tiling.tile_outer_raw if row_wise else None,
+                microtile=lhs_microtile,
             )
         elif role == 'rhs' and not tensor.is_parameter:
             shapes[tensor.name] = build_tensor_view(
@@ -434,6 +317,7 @@ def _build_matmul_io_views(node, microtiling: MatmulMicrotileConfig, tiling: Mat
                 full_outer=full_inner_lhs,
                 tile_outer=tiling.tile_inner_lhs,
                 tile_outer_raw=tiling.tile_inner_lhs_raw,
+                microtile=rhs_microtile,
             )
         else:
             shapes[tensor.name] = build_tensor_view(
@@ -457,6 +341,9 @@ def _build_matmul_io_views(node, microtiling: MatmulMicrotileConfig, tiling: Mat
             tile_inner=tiling.tile_inner_rhs,
             tile_inner_raw=tiling.tile_inner_rhs_raw,
             full_outer=align_up(last_outer, outer_granularity),
+            tile_outer=tiling.tile_outer if row_wise else None,
+            tile_outer_raw=tiling.tile_outer_raw if row_wise else None,
+            microtile=out_microtile,
         )
 
     return shapes
@@ -488,8 +375,31 @@ def _validate_matmul_family_rank_contract(node) -> None:
         )
 
 
+class _MatmulFamilyBase(FamilyResolver):
+    """Shared capabilities of the GEMM families: both reduce over their LHS rows."""
+
+    supported_fusions = frozenset({'bias', 'relu'})
+
+    def parallelism_candidates(self, node, device):
+        return matmul_parallelism_candidates(node, device)
+
+    def reorder_reduction_rows(self, node, tensor, order) -> None:
+        rhs = input_tensor_for_role(node, 'rhs')
+        order = np.asarray(order)
+        if not rhs.is_parameter:
+            raise NotImplementedError(
+                f'{node.name}: {self.op_type} can only adopt a reordered {tensor.name!r} into a constant RHS.'
+            )
+        data = np.asarray(rhs.data)
+        if data.ndim != 2 or data.shape[0] != order.size:
+            raise ValueError(
+                f'{node.name}: RHS {data.shape} does not have one row per element of {tensor.name!r} ({order.size}).'
+            )
+        rhs.data = data[order]
+
+
 @family_resolver('dense')
-class DenseFamilyResolver(FamilyResolver):
+class DenseFamilyResolver(_MatmulFamilyBase):
     op_type = 'dense'
 
     def validate_structure(self, node, _device) -> None:
@@ -497,7 +407,7 @@ class DenseFamilyResolver(FamilyResolver):
 
 
 @family_resolver('matmul')
-class MatmulFamilyResolver(FamilyResolver):
+class MatmulFamilyResolver(_MatmulFamilyBase):
     op_type = 'matmul'
 
     def validate_structure(self, node, _device) -> None:

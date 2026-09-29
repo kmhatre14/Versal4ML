@@ -1,7 +1,26 @@
 from __future__ import annotations
 
+import numpy as np
+
 from ..ir import TraitInstance, get_backend_context
+from ..op_impls import get_family_resolver_registry
 from .base import AIEPass
+from .utils import keeps_values
+
+
+def _row_permutation(shape, axis_order):
+    """Canonical row -> the row the view's own order put it at, or None when the two agree."""
+    shape = [int(d) for d in shape]
+    axis_order = [int(a) for a in axis_order]
+    if axis_order == sorted(axis_order):
+        return None
+    view_shape = [shape[axis] for axis in axis_order]
+    rows = np.arange(int(np.prod(view_shape[1:]))).reshape(view_shape[1:])
+    canonical_axes = [axis_order.index(axis) - 1 for axis in range(1, len(shape))]
+    return rows.transpose(canonical_axes).reshape(-1)
+
+
+_VIEW_OPS = ('concat', 'slice', 'split')
 
 
 class FoldViewOps(AIEPass):
@@ -22,6 +41,8 @@ class FoldViewOps(AIEPass):
                 changed = self._fold_concat(node) or changed
             elif node.op_type in ('slice', 'split'):
                 changed = self._fold_slice(node) or changed
+            elif node.op_type == 'reshape':
+                changed = self._fold_reshape(graph, node) or changed
 
         return changed
 
@@ -38,6 +59,13 @@ class FoldViewOps(AIEPass):
         in_tv = node.inputs[0]
         out_tv = node.outputs[0]
 
+        if out_tv.name in graph.output_tensor_names:
+            raise NotImplementedError(
+                f'{node.name}: transpose feeds graph output {out_tv.name!r}. A transpose folds into '
+                'its consumers as an io_view; a graph output has no consumer kernel to carry the view, '
+                'and the output boundary emits the producer buffer order as-is.'
+            )
+
         perm = node.metadata.get('perm')
         if perm is None:
             raise ValueError(f'{node.name}: missing transpose permutation metadata.')
@@ -50,6 +78,13 @@ class FoldViewOps(AIEPass):
             raise ValueError(f'{node.name}: invalid permutation {perm} for rank {rank}.')
         if (node.metadata.get('data_format', 'channels_last') or '').lower() != 'channels_last':
             raise ValueError(f'{node.name}: only channels_last transpose is supported.')
+
+        views = [c.name for c in out_tv.consumers if c.op_type in _VIEW_OPS]
+        if views:
+            raise NotImplementedError(
+                f'{node.name}: transpose feeds the view op(s) {views}, whose axes would then name the untransposed '
+                'tensor; a view op must be recorded on the canonical tensor.'
+            )
 
         # buffer_order is derived (the fixed axis reversal); only perm is view data.
         in_view = {
@@ -64,6 +99,45 @@ class FoldViewOps(AIEPass):
                 consumer.roles[in_tv.name] = consumer.roles.pop(out_tv.name)
 
         graph.remove_node(node, mode='bypass')
+        return True
+
+    def _fold_reshape(self, graph, node) -> bool:
+        """Fold a view of an output into the producing op: it writes the view directly.
+
+        The producing family states which views it can emit, so nothing here names an op type.
+        A view may also change the order of the rows a consumer reduces over; the consuming
+        family adopts that order into its constants.
+        """
+        source, out_tv = node.inputs[0], node.outputs[0]
+        producer = source.producer
+        kind = node.metadata['view']
+        registry = get_family_resolver_registry()
+        resolver = registry.find(producer.op_type) if producer is not None else None
+        if resolver is None or kind not in resolver.supported_output_views:
+            raise NotImplementedError(
+                f'{node.name}: {kind} must be written by its producer, but '
+                f'{producer.op_type if producer else "the graph input"} does not emit that view.'
+            )
+        if len(source.consumers) != 1:
+            raise NotImplementedError(
+                f'{node.name}: {source.name!r} has {len(source.consumers)} consumers, so its producer '
+                f'cannot write {kind} for all of them.'
+            )
+
+        if not keeps_values(source.precision, out_tv.precision):
+            raise NotImplementedError(
+                f'{node.name}: {kind} only rearranges values, but {out_tv.name!r} is quantized {out_tv.precision}, '
+                f'not {source.precision}.'
+            )
+        out_tv.precision = source.precision  # the producer's rounding is what the view carries
+
+        order = _row_permutation(source.shape, node.metadata['axis_order'])
+        if order is not None:
+            for consumer in list(out_tv.consumers):
+                registry.get(consumer.op_type).reorder_reduction_rows(consumer, out_tv, order)
+
+        producer.add_trait(TraitInstance('output_view', {'kind': kind}))
+        graph.remove_node(node, mode='contract')
         return True
 
     def _fold_concat(self, node) -> bool:
@@ -105,7 +179,6 @@ class FoldViewOps(AIEPass):
                 },
             )
         )
-        node.is_placeholder = True
         return True
 
     def _fold_slice(self, node) -> bool:
@@ -146,5 +219,4 @@ class FoldViewOps(AIEPass):
                 },
             )
         )
-        node.is_placeholder = True
         return True

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 
+from ...errors import ConfigRefused
 from ...ir import get_backend_context
 from ..base import AIEPass
 from .boundary import (
@@ -12,6 +13,7 @@ from .boundary import (
     row_band_writer_descs,
 )
 from .descriptors import localize_descriptor, rebase_descriptor_offset
+from .legality import uses_stream
 from .model import GraphInputSpec, TransportUnit
 
 
@@ -45,9 +47,26 @@ class LegalizeMemtilePortLimits(AIEPass):
             consumer_ports = self._consumer_port_ids(entry, ctx)
 
             if entry.decision.realization == 'direct':
+                if entry.producer.node is None:
+                    port_base = next_graph_input_port
+                    next_graph_input_port += len(producer_ports)
+                    descriptors = graph_input_port_descs(entry, ctx, port_base)
+                    entry.graph_input = GraphInputSpec(
+                        descriptors,
+                        graph_input_writer_port_descs(
+                            descriptors, stream=uses_stream(ctx.ir.execution, entry.endpoints())
+                        ),
+                    )
+                    producer_ports = tuple(port_base + index for index in range(len(producer_ports)))
                 entry.unit = TransportUnit(producer_ports, consumer_ports)
                 rewritten.append(entry)
                 continue
+
+            if max_in <= 0 or max_out <= 0:
+                raise RuntimeError(
+                    f'{entry.logical_tensor}: memory-tile transport selected on a device without usable '
+                    'memory-tile ports.'
+                )
 
             p = len(producer_ports)
             c = len(consumer_ports) if entry.consumers else p
@@ -96,7 +115,7 @@ class LegalizeMemtilePortLimits(AIEPass):
 
             changed = True
             if entry.producer.ports is not None:
-                raise NotImplementedError(f'{entry.logical_tensor}: sharded slice transport is not implemented.')
+                raise ConfigRefused(f'{entry.logical_tensor}: sharded slice transport is not implemented.')
             self._validate_one_stage_ratio(entry, p, c)
 
             p_chunks = self._split_ports_serial(p, units)
@@ -173,9 +192,6 @@ class LegalizeMemtilePortLimits(AIEPass):
             raise RuntimeError(f'{entry.logical_tensor}: missing transport decision; run classification first.')
         if len(entry.consumers) > 1 or (entry.consumers and entry.graph_output):
             raise RuntimeError(f'{entry.logical_tensor}: memtile legalization requires one independent transport leg.')
-        if entry.decision.realization == 'direct':
-            if entry.producer.node is None or entry.graph_output or len(entry.consumers) != 1:
-                raise RuntimeError(f'{entry.logical_tensor}: direct realization requires one internal consumer leg.')
 
     def _single_unit(self, entry, ctx, producer_ports, consumer_ports, port_base: int) -> TransportUnit:
         if entry.producer.node is None:
@@ -199,12 +215,12 @@ class LegalizeMemtilePortLimits(AIEPass):
     @staticmethod
     def _validate_one_stage_ratio(entry, producer_count: int, consumer_count: int) -> None:
         if entry.consumers and consumer_count < producer_count:
-            raise NotImplementedError(
+            raise ConfigRefused(
                 f'{entry.logical_tensor}: shard transport requires relay; one-stage sharding cannot contract '
                 f'producer_ports={producer_count} to consumer_ports={consumer_count}.'
             )
         if entry.consumers and consumer_count % producer_count != 0:
-            raise NotImplementedError(
+            raise ConfigRefused(
                 f'{entry.logical_tensor}: shard transport requires relay; one-stage sharding cannot regroup '
                 f'producer_ports={producer_count} to consumer_ports={consumer_count}.'
             )
@@ -215,7 +231,7 @@ class LegalizeMemtilePortLimits(AIEPass):
         c_per_p = c // p
         per_shard_out = max((len(chunk) * c_per_p for chunk in p_chunks), default=0)
         if entry.producer.node is not None and per_shard_out > max_out:
-            raise NotImplementedError(
+            raise ConfigRefused(
                 f'{entry.logical_tensor}: shard transport requires relay; one-stage sharding cannot realize '
                 f'producer_ports={p} -> consumer_ports={c} under memtile out-port limit {max_out}.'
             )
@@ -253,13 +269,13 @@ class LegalizeMemtilePortLimits(AIEPass):
             offset = int(desc['offset'][shard_dim])
             extent = int(desc['io_tiling_dimension'][shard_dim])
             if offset < 0 or extent <= 0 or offset + extent > full_dim:
-                raise NotImplementedError(
+                raise ConfigRefused(
                     f'{entry.logical_tensor}: shard transport requires relay; consumer port {c_port} range '
                     f'[{offset}, {offset + extent}) is invalid for producer shard dim{shard_dim} extent {full_dim}.'
                 )
             group = offset // port_stride
             if group < 0 or group >= len(producer_ports) or offset + extent > (group + 1) * port_stride:
-                raise NotImplementedError(
+                raise ConfigRefused(
                     f'{entry.logical_tensor}: shard transport requires relay; consumer port {c_port} range '
                     f'[{offset}, {offset + extent}) crosses producer shard boundary for slice {group}.'
                 )
@@ -273,7 +289,7 @@ class LegalizeMemtilePortLimits(AIEPass):
             chunk.sort()
             expected = len(p_ports) * c_per_p
             if len(chunk) != expected:
-                raise NotImplementedError(
+                raise ConfigRefused(
                     f'{entry.logical_tensor}: shard transport requires relay; expected {expected} consumer ports '
                     f'for producer slice set {p_ports}, got {len(chunk)}.'
                 )
@@ -285,10 +301,10 @@ class LegalizeMemtilePortLimits(AIEPass):
     @staticmethod
     def _validate_limits(entry, max_in: int, max_out: int) -> None:
         if len(entry.unit.producer_ports) > max_in:
-            raise RuntimeError(f'{entry.logical_tensor}: shard exceeds memtile in-port limit {max_in}.')
+            raise ConfigRefused(f'{entry.logical_tensor}: shard exceeds memtile in-port limit {max_in}.')
         output_count = len(entry.unit.consumer_ports) if entry.consumers else len(entry.unit.producer_ports)
         if output_count > max_out:
-            raise RuntimeError(f'{entry.logical_tensor}: shard exceeds memtile out-port limit {max_out}.')
+            raise ConfigRefused(f'{entry.logical_tensor}: shard exceeds memtile out-port limit {max_out}.')
 
     @staticmethod
     def _producer_port_ids(entry, ctx):
@@ -341,7 +357,7 @@ class LegalizeMemtilePortLimits(AIEPass):
         )
         full_dim = int(d0['buffer_dimension'][shard_dim])
         if full_dim != port_stride * len(ports):
-            raise RuntimeError(
+            raise ConfigRefused(
                 f'{entry.logical_tensor}: shard transport is not legal on dim{shard_dim}; expected '
                 f'buffer_dimension[{shard_dim}] == port_stride * ports ({full_dim} != {port_stride} * {len(ports)}).'
             )

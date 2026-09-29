@@ -9,35 +9,47 @@
 
 `aie4ml` is an end-to-end compiler that generates **optimized** AIE firmware automatically, which can be then built and simulated directly using **AMD Vitis**. It targets the **AMD AI Engine (AIE)** from model-level frontends and lowers supported operators into AIE graphs and kernels as a standalone AIE project.
 
-- Current hardware targets: AIE-ML and AIE-MLv2 devices.
+- Current hardware targets: AIE1, AIE-ML and AIE-MLv2 devices.
 - Current frontend paths: ONNX for explicit operator graphs, and an optional [`hls4ml`](https://github.com/fastmachinelearning/hls4ml) frontend path.
 
-## Current Support
+## Supported Operators
 
-aie4ml currently supports Dense/GEMM, dynamic MatMul, Elementwise Add, quantized LayerNorm, quantized Softmax (approx.), last-two-axis Permute, Split/Slice, Concat, fanout, and fused ReLU across AIE-ML and AIE-MLv2 devices.
+The full constraints are in [docs/support.md](docs/support.md).
 
-See the [operator support matrix](docs/support.md) for coverage, tensor and transport contracts, and current limitations.
+| Operator | AIE1 | AIE-ML | AIE-MLv2 | Precision (inputs × weights) | Notes |
+| --- | :---: | :---: | :---: | --- | --- |
+| Dense (Gemm, MatMul with constant weights) | ✅ | ✅ | ✅ | int8 × int8, int16 × int8, float32 on all; int16 × int16 and bfloat16 on AIE-ML and AIE-MLv2; FP8 (E4M3) on AIE-MLv2 | Optional bias, fused ReLU. |
+| MatMul (two activations) | ✅ | ✅ | ✅ | As Dense | The right operand is 2-D; it may be broadcast over the left operand's batch axes. |
+| Conv2D (including grouped, depthwise and pointwise) | ✅ | ✅ | ✅ | int8 × int8 on all; int16 × int8 on AIE-ML and AIE-MLv2 (int8 or int16 output) | Batch 1, kernels up to 7×7, padding smaller than the kernel, any stride (int16 inputs: horizontal stride 1), no dilation. Fuses bias, ReLU and a following MaxPool. Depthwise runs a channelwise kernel on AIE-ML and AIE-MLv2. |
+| MaxPool | ✅ | ✅ | ✅ | As its Conv2D | 2×2, stride 2, directly after a Conv2D (ReLU on either side). |
+| BatchNormalization | ✅ | ✅ | ✅ | — | Folded into the preceding Conv2D or Dense (`QConv2DBatchnorm`, Dense + BatchNormalization, or a folded ONNX export). |
+| ReLU | ✅ | ✅ | ✅ | — | Fused into the Dense or Conv2D. |
+| Add | ✅ | ✅ | ✅ | Both inputs and the output of one type | Same shapes; no broadcasting. |
+| LayerNorm | ✅ | ✅ | ✅ | int8 | Last axis. |
+| Softmax | ✅ | ✅ | ✅ | int8 in, uint8 or int16 out | Last axis. Exact integer exponential (beta), or a faster surrogate for models trained with it. |
+| Flatten / Reshape | ✅ | ✅ | ✅ | — | One sample to `[1, K]`, from a Conv2D into a Dense; no data is copied. |
+| Transpose | ✖️ | ✅ | ✅ | — | Of the last two axes. |
+| Slice, Split, Concat | ✅ | ✅ | ✅ | — | Along the boundaries of the producing layer's tiles; no data is copied. |
+
+8-bit inputs against 16-bit weights (int8 × int16) are not supported.
 
 ## Prerequisites
-
-- AMD Vitis 2025.2 and a valid AIE tools license.
+- AMD Vitis 2026.1.1 and a valid AIE tools license.
+  *(aie4ml tracks the newest AIE compiler; older releases may fail to compile some kernels.)*
 - Python 3.10+.
-- Optional: [`hls4ml`](https://github.com/fastmachinelearning/hls4ml) if using the hls4ml frontend integration.
-
-## Frontend Compatibility
-
-The ONNX path is the recommended route for operator-level compiler development and for models that already express quantized tensors and Q/DQ boundaries explicitly. The hls4ml path is intended for MLP-style pipelines at the moment.
 
 ## Installation
 
 ```bash
-pip install aie4ml
+pip install "aie4ml[onnx]"     # ONNX frontend
+pip install "aie4ml[hls4ml]"   # hls4ml frontend
 ```
 
-Install hls4ml only if you need the hls4ml frontend/backend integration:
+Keras 3 and QKeras v3 models need hls4ml 1.4. Until it is released, install hls4ml from upstream commit:
 
 ```bash
-pip install hls4ml
+pip install qkeras-v3 "tensorflow~=2.16.0" \
+    "hls4ml @ git+https://github.com/fastmachinelearning/hls4ml.git@a2abb4d22e7762a870cd46ccf3e07ff6a5622ed5"
 ```
 
 ## Documentation & Tutorials
@@ -49,6 +61,13 @@ Tutorial 2: [`tutorials/tutorial_2.ipynb`](tutorials/tutorial_2.ipynb)
 
 General `hls4ml` concepts: [https://fastmachinelearning.org/hls4ml](https://fastmachinelearning.org/hls4ml)
 
+
+### Frontends
+
+| Frontend | Models |
+| --- | --- |
+| ONNX (preferred) | Quantized operator graphs with QuantizeLinear/DequantizeLinear boundaries (QDQ). |
+| hls4ml | Keras 3 and QKeras v3: Dense, Conv2D, DepthwiseConv2D, QConv2DBatchnorm, MaxPooling2D, Flatten, ReLU activations and LayerNormalization. Split a SeparableConv2D into its depthwise and pointwise layers. |
 
 ## Maintainer
 

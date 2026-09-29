@@ -85,6 +85,7 @@ def _finalize(ctx: OnnxImportContext, graph_proto) -> None:
     for output in graph_proto.output:
         if output.name not in ctx.value_tensors:
             raise ValueError(f'Graph output {output.name}: expected a lowered semantic tensor.')
+        ctx.canonical_source(output.name, f'graph output {output.name}')
         tensor = ctx.value_tensors[output.name]
         if output.name not in graph.tensors:
             graph.tensors.pop(tensor.name, None)
@@ -93,9 +94,15 @@ def _finalize(ctx: OnnxImportContext, graph_proto) -> None:
         graph.mark_graph_output(output.name)
 
     for node in graph.nodes:
-        role_names = list(node.metadata.get('input_roles') or [])
+        role_names = node.metadata.pop('input_roles', None)
         if role_names:
             set_input_roles(node, node.inputs, role_names)
+
+    for target, source in ctx.precision_mirrors:
+        tensor = graph.tensors.get(target)
+        origin = graph.tensors.get(source)
+        if tensor is not None and tensor.precision is None and origin is not None:
+            tensor.precision = origin.precision
 
     for tensor in graph.tensors.values():
         if tensor.is_parameter:

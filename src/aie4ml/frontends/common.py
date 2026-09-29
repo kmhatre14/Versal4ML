@@ -1,22 +1,113 @@
 from __future__ import annotations
 
-from ..ir import TraitDefinition
+from typing import Any, Dict
+
+from ..ir.graph import ROUTE_MODES, STAGING_CONTRACTS, TENSOR_LAYOUTS
+from ..op_impls.common_types import PORT_KINDS
+
+_DIRECTIVE_FIELDS = {
+    'placement': ('col', 'row'),
+    'microtiling': ('microtile_m', 'microtile_k', 'microtile_n'),
+    'parallelism': ('cas_num', 'cas_length', 'contract', 'parallel_factor'),
+    'io_route': ('inputs', 'outputs'),
+    'hccs': ('B', 'S', 'Dmax', 'param_sets', 'inv_shift', 'use_clb'),
+}
+# Scalar directives carried by this fork on top of upstream's set:
+#   run_on           'aie' (default) | 'pl': offload the layer to the PL fabric (ExcisePLNodes).
+#   cols_valid       softmax logical key count; the kernel masks lanes [cols_valid, cols).
+#   staging_contract elementwise staging override ('outer' | 'inner'); read by the Add resolver.
+RUN_ON_DOMAINS = frozenset({'aie', 'pl'})
+DIRECTIVES = frozenset(
+    {*_DIRECTIVE_FIELDS, 'layout', 'ports', 'approximation', 'run_on', 'cols_valid', 'staging_contract'}
+)
 
 
-def register_default_traits(ctx) -> None:
-    ctx.traits.register(
-        TraitDefinition(
-            name='fused_activation',
-            dialects=(ctx.device.dialect,),
-            fields=('activation',),
-            description='Indicates that an activation has been fused into the producer op.',
-        )
-    )
-    ctx.traits.register(
-        TraitDefinition(
-            name='io_view',
-            dialects=(ctx.device.dialect,),
-            fields=('inputs', 'outputs'),
-            description='Per-tensor logical-to-physical view mapping for IO/staging.',
-        )
-    )
+def _group(name: str, key: str, value: Any) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TypeError(f'{name}: the {key} directive must be a dict.')
+    fields = _DIRECTIVE_FIELDS[key]
+    unknown = sorted(set(value) - set(fields))
+    if unknown or not value:
+        raise ValueError(f'{name}: {key} takes some of {list(fields)}, got {sorted(value)}.')
+    return dict(value)
+
+
+def normalize_directives(name: str, raw: Any) -> Dict[str, Any]:
+    """Validate one layer's directives. Anything unknown is refused, never dropped."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise TypeError(f'{name}: layer directives must be a dict.')
+    unknown = sorted(set(raw) - DIRECTIVES)
+    if unknown:
+        raise ValueError(f'{name}: unknown directive(s) {unknown}; expected some of {sorted(DIRECTIVES)}.')
+
+    directives: Dict[str, Any] = {}
+
+    if 'placement' in raw:
+        placement = _group(name, 'placement', raw['placement'])
+        if set(placement) != {'col', 'row'}:
+            raise ValueError(f'{name}: placement needs both col and row.')
+        directives['placement'] = {key: int(value) for key, value in placement.items()}
+
+    if 'microtiling' in raw:
+        directives['microtiling'] = {key: int(v) for key, v in _group(name, 'microtiling', raw['microtiling']).items()}
+
+    if 'parallelism' in raw:
+        parallelism = _group(name, 'parallelism', raw['parallelism'])
+        directives['parallelism'] = {key: str(v) if key == 'contract' else int(v) for key, v in parallelism.items()}
+        contract = directives['parallelism'].get('contract')
+        if contract is not None and contract not in STAGING_CONTRACTS:
+            raise ValueError(f'{name}: unknown contract {contract!r}; expected one of {sorted(STAGING_CONTRACTS)}.')
+
+    if 'io_route' in raw:
+        routes: Dict[str, Dict[str, str]] = {}
+        for direction, modes in _group(name, 'io_route', raw['io_route']).items():
+            if not isinstance(modes, dict):
+                raise TypeError(f'{name}: io_route {direction} must map tensor names to route modes.')
+            bad = {tensor: mode for tensor, mode in modes.items() if mode not in ROUTE_MODES}
+            if bad:
+                raise ValueError(f'{name}: io_route modes {bad}; expected one of {sorted(ROUTE_MODES)}.')
+            routes[direction] = {str(tensor): str(mode) for tensor, mode in modes.items()}
+        directives['io_route'] = routes
+
+    if 'layout' in raw:
+        layout = str(raw['layout'])
+        if layout not in TENSOR_LAYOUTS:
+            raise ValueError(f'{name}: unknown layout {layout!r}; expected one of {sorted(TENSOR_LAYOUTS)}.')
+        directives['layout'] = layout
+
+    if 'ports' in raw:
+        ports = str(raw['ports'])
+        if ports not in PORT_KINDS:
+            raise ValueError(f'{name}: unknown ports {ports!r}; expected one of {sorted(PORT_KINDS)}.')
+        directives['ports'] = ports
+
+    if 'approximation' in raw:
+        directives['approximation'] = str(raw['approximation'])
+
+    if 'hccs' in raw:
+        directives['hccs'] = _group(name, 'hccs', raw['hccs'])
+
+    if 'run_on' in raw:
+        run_on = str(raw['run_on']).lower()
+        if run_on not in RUN_ON_DOMAINS:
+            raise ValueError(f"{name}: run_on must be one of {sorted(RUN_ON_DOMAINS)}, got {run_on!r}.")
+        if run_on == 'pl':  # 'aie' is the default; only a PL offload is recorded
+            directives['run_on'] = 'pl'
+
+    if 'cols_valid' in raw:
+        cols_valid = int(raw['cols_valid'])
+        if cols_valid < 1:
+            raise ValueError(f'{name}: cols_valid must be >= 1, got {cols_valid}.')
+        directives['cols_valid'] = cols_valid
+
+    if 'staging_contract' in raw:
+        staging = str(raw['staging_contract'])
+        if staging not in STAGING_CONTRACTS:
+            raise ValueError(
+                f'{name}: unknown staging_contract {staging!r}; expected one of {sorted(STAGING_CONTRACTS)}.'
+            )
+        directives['staging_contract'] = staging
+
+    return directives

@@ -1,33 +1,36 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict
+from typing import Any, ClassVar, Dict
 
 from ....aie_types import AIEDataType, FloatIntent
-from ....ir.graph import OpImplInstance, OpNode, input_tensor_for_role
+from ....errors import ConfigRefused
+from ....ir.graph import ExecutionInstance, OpNode, input_tensor_for_role
 from ....passes.utils import sanitize_identifier
-from ...base import OpImplFootprint, OpImplVariant
-from ...common_types import PortBinding, PortMap
+from ...base import BufferLocation, OpImplFootprint, OpImplVariant, row_flow
+from ...common_types import PortBinding, PortMap, kernel_endpoints
 from ...registry import register_variant
 from ...utils import (
+    MicrotileShape,
     ParallelismConfig,
     build_io_views,
     describe_partition_staging,
     extract_inner_outer,
     find_tile_split,
+    inherited_microtile,
+    layout_variant_matches,
     parse_directives,
 )
 from ...utils.io import view_shape
 from ...utils.precision import (
     aie_rounding_token,
+    infer_accumulator_tag,
     resolve_exact_storage_dtype,
     storage_bytes_for_spec,
     to_quant_intent,
 )
 from .common import (
     BETA_FRAC_BITS,
-    DEFAULT_ISQRT_NR_ITERS,
-    DEFAULT_USE_AIE_INVSQRT,
     GAMMA_FRAC_BITS,
     layernorm_vec_size,
     pack_layernorm_param,
@@ -60,17 +63,25 @@ def _resolve_eps_q0(node_name: str, metadata: dict, input_frac: int) -> int:
     return eps_q0
 
 
-@register_variant
-class LayerNormI8OpImplVariant(OpImplVariant):
-    variant_id = 'layer_norm.i8.v1'
+class _LayerNormVariantBase(OpImplVariant):
+    """Everything the LayerNorm variants share, independent of the layout they normalise in."""
+
+    #: The `layout:` directive name this variant answers to -- the sole selector between the
+    #: two. Only a selection key: the layout the op actually writes is its staging descriptor,
+    #: and the microtile it publishes for inheritance comes from output_microtile.
+    layout_name: ClassVar[str]
+
     op_type = 'layer_norm'
     graph_header = 'layer_norm_graph.h'
     graph_name = 'layer_norm_graph'
     param_template = 'layer_norm'
     plevel = 10
+    supported_directives: ClassVar[frozenset] = frozenset({'layout', 'parallelism'})
 
-    def matches(self, node: OpNode, device) -> bool:
-        if device.generation not in ('AIE-ML', 'AIE-MLV2'):
+    def matches(self, node: OpNode, device, _directives) -> bool:
+        if not layout_variant_matches(node, self.layout_name):
+            return False
+        if device.generation not in ('AIE', 'AIE-ML', 'AIE-MLV2'):
             return False
         in_tensor = input_tensor_for_role(node, 'lhs')
         if isinstance(in_tensor.precision, FloatIntent):
@@ -80,8 +91,12 @@ class LayerNormI8OpImplVariant(OpImplVariant):
         # int8 output always (feeds the next int8 matmul); input may be int16 (residual stream).
         return int(in_prec.width) in (8, 16) and bool(in_prec.signed) and int(out_prec.width) == 8 and bool(out_prec.signed)
 
-    def resolve(self, node: OpNode, device, directives=None) -> LayerNormConfig:
-        io_route, input_contracts, parallel_cfg = parse_directives(directives)
+    def resolve_microtile(self, _node: OpNode, _input_contracts):
+        """The microtile this variant normalises in, or None when it works on whole rows."""
+        return None
+
+    def resolve(self, node: OpNode, device, directives, input_contracts) -> LayerNormConfig:
+        io_route, parallel_cfg = parse_directives(directives)
 
         in_tensor = input_tensor_for_role(node, 'lhs')
         out_tensor = node.outputs[0]
@@ -110,7 +125,7 @@ class LayerNormI8OpImplVariant(OpImplVariant):
 
         cas_num, tile_outer = find_tile_split(
             partition_size=last_outer,
-            max_rows=max(1, int(device.rows)),
+            max_rows=max(1, int(device.rows) - int(device.row_start)),
             bank_bytes=int(device.bank_mem_bytes),
             tile_bytes_fn=lambda to: max(
                 outer_prefix * to * full_inner * in_bpp,
@@ -125,6 +140,7 @@ class LayerNormI8OpImplVariant(OpImplVariant):
             descending=True,
         )
 
+        microtile = self.resolve_microtile(node, input_contracts)
         io_views = build_io_views(
             node,
             [in_tensor],
@@ -135,24 +151,26 @@ class LayerNormI8OpImplVariant(OpImplVariant):
             tile_outer=tile_outer,
             tile_inner_raw=full_inner,
             tile_outer_raw=tile_outer,
+            microtile=microtile,
         )
-
-        out_shift = int(to_quant_intent(out_tensor.precision).frac)
 
         return LayerNormConfig(
             precision=precision,
-            parallelism=ParallelismConfig(cas_num=int(cas_num)),
+            parallelism=ParallelismConfig(cas_num=int(cas_num), contract='outer'),
             rows=int(outer_prefix * tile_outer),
             cols=int(full_inner),
             vec_size=int(vec_size),
+            accumulator_tag=infer_accumulator_tag(device, precision['lhs'], precision['lhs'], None),
             gamma_shift=int(GAMMA_FRAC_BITS),
-            out_shift=out_shift,
+            out_shift=int(to_quant_intent(out_tensor.precision).frac),
             eps_q0=_resolve_eps_q0(node.name, node.metadata, int(precision['lhs'].frac)),
-            isqrt_nr_iters=int(DEFAULT_ISQRT_NR_ITERS),
-            use_aie_invsqrt=bool(DEFAULT_USE_AIE_INVSQRT),
             rounding_mode=aie_rounding_token(precision['output']),
+            alternating_horizontal=device.cascade_layout == 'alternating_horizontal',
             io_views=io_views,
             io_route=io_route,
+            layout=self.layout_name,
+            microtile=microtile,
+            transpose_input=io_views[in_tensor.name].is_transposed,
         )
 
     def validate_config(self, node: OpNode, config: LayerNormConfig, device) -> None:
@@ -170,19 +188,26 @@ class LayerNormI8OpImplVariant(OpImplVariant):
                 'integer LayerNorm cannot left-shift or exceed NORM_SHIFT=15.'
             )
 
-    def build_template_params(self, _node: OpNode, config: LayerNormConfig):
-        return {f: getattr(config, f) for f in config.__dataclass_fields__}
+    def kernel_params(self, node: OpNode, config: LayerNormConfig):
+        params = {f: getattr(config, f) for f in config.__dataclass_fields__}
+        return params
 
     def describe_input_staging(self, _node, config, tensor_name, port, buf_dims=None, _producer=None):
-        return describe_partition_staging(config.io_views[tensor_name], port, 'read', 'outer', buf_dims)
+        return describe_partition_staging(
+            config.io_views[tensor_name],
+            port,
+            'read',
+            'outer',
+            buf_dims,
+        )
 
     def describe_output_staging(self, _node, config, tensor_name, port, buf_dims=None):
         return describe_partition_staging(config.io_views[tensor_name], port, 'write', 'outer', buf_dims)
 
-    def output_staging_contract(self, _node, _config: LayerNormConfig, _tensor_name: str):
-        return 'outer'
+    def output_staging_contract(self, _node, config: LayerNormConfig, _tensor_name: str):
+        return str(config.parallelism.contract)
 
-    def pack(self, inst: OpImplInstance) -> Dict[str, Any]:
+    def pack(self, inst: ExecutionInstance) -> Dict[str, Any]:
         p = inst.config
         gamma_tensor = input_tensor_for_role(inst.node, 'gamma')
         beta_tensor = input_tensor_for_role(inst.node, 'beta')
@@ -194,6 +219,7 @@ class LayerNormI8OpImplVariant(OpImplVariant):
                 full_inner=int(p.cols),
                 frac=int(p.precision['gamma'].frac),
                 cas_num=cas_num,
+                microtile=p.microtile,
             ),
             'packed_beta': pack_layernorm_param(
                 beta_tensor.data,
@@ -201,10 +227,11 @@ class LayerNormI8OpImplVariant(OpImplVariant):
                 full_inner=int(p.cols),
                 frac=int(p.precision['beta'].frac),
                 cas_num=cas_num,
+                microtile=p.microtile,
             ),
         }
 
-    def get_artifacts(self, inst: OpImplInstance):
+    def get_artifacts(self, inst: ExecutionInstance):
         inst_name = sanitize_identifier(inst.name)
         p = inst.config
         return [
@@ -231,12 +258,88 @@ class LayerNormI8OpImplVariant(OpImplVariant):
         ]
 
     def footprint(self, node: OpNode, config: LayerNormConfig) -> OpImplFootprint:
-        return OpImplFootprint(width=1, height=int(config.parallelism.cas_num), extras={'keepout_left': 1})
+        return OpImplFootprint(
+            width=1,
+            height=int(config.parallelism.cas_num),
+        )
+
+    def buffer_locations(self, _node: OpNode, config: LayerNormConfig, anchor_row: int):
+        locations = []
+        for row in range(int(config.parallelism.cas_num)):
+            flow = row_flow(config.alternating_horizontal, int(anchor_row) + row, 1)
+            locations.append(BufferLocation('in1', row, flow.input_col, row, (0, 3)))
+            locations.append(BufferLocation('out1', row, flow.output_col, row, (0, 3)))
+        return tuple(locations)
 
     def build_ports(self, node: OpNode, config: LayerNormConfig):
         in_tensor = input_tensor_for_role(node, 'lhs')
         n = int(config.parallelism.cas_num)
         return PortMap(
-            inputs={in_tensor.name: PortBinding(group='in1', count=n)},
-            outputs={node.outputs[0].name: PortBinding(group='out1', count=n)},
+            inputs={in_tensor.name: PortBinding('in1', n, endpoints=kernel_endpoints(n, 'in[0]'))},
+            outputs={node.outputs[0].name: PortBinding('out1', n, endpoints=kernel_endpoints(n, 'out[0]'))},
         )
+
+
+@register_variant
+class LayerNormLinearOpImplVariant(_LayerNormVariantBase):
+    """LayerNorm over row-contiguous data -- the layout every non-matmul op reads and writes."""
+
+    variant_id = 'layer_norm.i8.v1'
+    layout_name = 'linear'
+
+
+@register_variant
+class LayerNormTiledOpImplVariant(_LayerNormVariantBase):
+    """LayerNorm over microtiles, so a matmul on either side needs no memtile to reorder.
+
+    A block holds one lane group per row, which also lets the reduction be segmented (once
+    per row band) instead of a full cross-lane reduce per row.
+    """
+
+    variant_id = 'layer_norm.i8.tiled.v1'
+    layout_name = 'tiled'
+    supported_directives = _LayerNormVariantBase.supported_directives | {'microtiling'}
+    plevel = 11
+    kernel_transposes_microtile = True
+
+    def resolve_microtile(self, node: OpNode, input_contracts):
+        """Match the producer's microtile so the edge is direct; else choose our own."""
+        return inherited_microtile(node, input_contracts) or self.preferred_microtile(node)
+
+    def preferred_microtile(self, node: OpNode) -> MicrotileShape:
+        """This kernel's own microtile when nothing upstream constrains it (e.g., a graph boundary).
+
+        A `microtiling` directive pins it (microtile_m -> row band, microtile_n -> feature block);
+        otherwise 4x8.
+        """
+        mt = node.directives.get('microtiling')
+        if mt is None:
+            return MicrotileShape(outer=4, inner=8)
+        if set(mt) != {'microtile_m', 'microtile_n'}:
+            raise ValueError(f'{node.name}: microtiling takes microtile_m and microtile_n here, got {sorted(mt)}.')
+        return MicrotileShape(outer=int(mt['microtile_m']), inner=int(mt['microtile_n']))
+
+    def validate_config(self, node: OpNode, config: LayerNormConfig, device) -> None:
+        super().validate_config(node, config, device)
+        mt = config.microtile
+        if config.rows % mt.outer:
+            raise ConfigRefused(
+                f'{node.name}: rows={config.rows} must be a whole number of {mt.outer}-row microtile '
+                f'bands. Partitioning across kernels chose this tile height, so adjust cas_num.'
+            )
+        if config.cols % mt.inner:
+            raise ValueError(f'{node.name}: cols={config.cols} must be a whole number of {mt.inner}-wide microtiles.')
+        block_bytes = mt.outer * mt.inner * storage_bytes_for_spec(config.precision['lhs'])
+        if block_bytes < 16:
+            raise ValueError(
+                f'{node.name}: a {mt.outer}x{mt.inner} microtile of '
+                f'{config.precision["lhs"].c_type} is {block_bytes} bytes, under the 16-byte minimum '
+                f'vector width. This layout needs a wider microtile or a wider dtype.'
+            )
+        if mt.inner < 8 or mt.outer < 2 or mt.outer > 8 or mt.outer * mt.inner > 64:
+            raise ValueError(
+                f'{node.name}: the tiled LayerNorm cannot normalise a {mt.outer}x{mt.inner} microtile. '
+                f'It needs 2 <= outer <= 8, inner >= 8, and outer*inner <= 64, because the gamma/beta '
+                f'lane group and the widened block each have to be a legal vector width. The producer '
+                f"chose this tiling; retile it, or run this LayerNorm as layout='linear'."
+            )
