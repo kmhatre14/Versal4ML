@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -72,8 +74,6 @@ class DeviceSpec:
     # PLMemory selects.
     uram: Optional[RamPool]
     bram: Optional[RamPool]
-    dialect: str
-    vector_bytes: int = 64
     # Memtile DMA-channel budget, distinct from the stream-port caps above. A memtile has
     # a fixed number of mm2s (read) and s2mm (write) DMA channels -- 6 each on AIE-ML --
     # and each shared-buffer reader consumes one mm2s channel, each writer one s2mm. The
@@ -88,18 +88,11 @@ class DeviceSpec:
     # high-fanout shared buffers can exhaust it (aiecompiler 77-4352). Setting 1 halves
     # the BD demand and serializes those transfers.
     shared_buffer_num_buffers: int = 2
-    # Keep the default 1-row top/bottom placement keepout on the single-tile attention head
-    # kernels (score/ctx matmul, softmax). The keepout spreads them out for the router
-    # (aiecompiler 35-3166) but costs a 2x3 block per kernel; multi-head, multi-layer graphs
-    # can run out of array. False drops it for those kernels only.
+    # Legacy placement keepout switches from the keepout-based placer. Upstream's placer (merged
+    # 2026-09-29) models each kernel's buffer locations instead and has no keepouts, so these are
+    # accepted for existing model scripts but currently have NO effect on placement.
     attention_vertical_keepout: bool = True
-    # Same 1-row top/bottom keepout, for the single-row Dense and elementwise Add kernels.
-    # Each such kernel then blocks a 2x3 region, which caps deep encoder stacks well below
-    # the array's core count (a 6-encoder JetFormer-tiny needs ~305 of 296 cells with it).
-    # False drops it for those kernels only; the router may then need to work harder.
     dense_vertical_keepout: bool = True
-    # Concrete Vitis FPGA part string (e.g. 'xcve2802-vsvh1760-2MP-e-S'), 
-    part: str = ''
     # PL on-chip budget for the data mover preload buffers, as block geometry. The buffers are
     # bound to URAM or BRAM depending on PLMemory, so both pools are carried here; system
     # planning picks the matching one. Sourced from the catalog's "UltraRAM"/"BlockRAM" entries;
@@ -165,7 +158,6 @@ class DeviceSpec:
             shared_buffer_num_buffers=int(cfg.get('SharedBufferNumBuffers', 2)),
             attention_vertical_keepout=bool(cfg.get('AttentionVerticalKeepout', True)),
             dense_vertical_keepout=bool(cfg.get('DenseVerticalKeepout', True)),
-            part=str(cfg.get('Part', '') or ''),
             max_mem_in_ports=int(require(cfg, 'MaxMemTileInPorts')),
             max_mem_out_ports=int(require(cfg, 'MaxMemTileOutPorts')),
             vector_bytes=int(require(cfg, 'VectorBytes')),
@@ -201,9 +193,21 @@ class AIEBackendContext:
     project_config: ProjectConfig
     aie_config: Dict[str, Any] = field(default_factory=dict)
     ir: AIEPipelineIR = field(default_factory=AIEPipelineIR)
-    # The source frontend model (hls4ml ModelGraph). 
+    # The source frontend model (hls4ml ModelGraph). Read-only to the backend (the PL generator
+    # builds sub-models from it), and it holds framework objects (Keras layers) that cannot be
+    # deep-copied, so __deepcopy__ shares it by reference.
     source_model: Any = None
     emitted: Optional[str] = None  # configuration_fingerprint() of the project last written
+
+    def __deepcopy__(self, memo):
+        """Deep-copy everything except source_model, which is shared. The design search
+        (choose_parallelism) deep-copies the context for every trial build."""
+        clone = type(self).__new__(type(self))
+        memo[id(self)] = clone
+        for f in dataclasses.fields(self):
+            value = getattr(self, f.name)
+            setattr(clone, f.name, value if f.name == 'source_model' else copy.deepcopy(value, memo))
+        return clone
 
     def configuration_fingerprint(self) -> str:
         """A hash of what a project is generated from: the device, the AIE configuration, every node's directives

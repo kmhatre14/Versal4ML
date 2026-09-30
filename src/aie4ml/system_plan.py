@@ -112,14 +112,13 @@ def _check_memory_stream_fits(ctx, pl_memory: str, ifm_banks: List, ofm_banks: L
     lists. Suggests the other pool when it would fit. Returns blocks."""
     avail, _, width, label = _pl_pool(ctx, pl_memory)
     needed = _stream_buffer_blocks(ctx, pl_memory, ifm_banks, ofm_banks)
-    if avail and needed > avail:
-    needed = _stream_buffer_blocks(ctx, pl_memory, n_ifm, n_ofm, ifm_per_stream, ofm_per_stream)
     if needed > avail:
         other = 'bram' if pl_memory == 'uram' else 'uram'
         hint = ' Reduce the PLIO count (coarser slice) or target a larger device.'
+        # _pl_pool raises for a pool the device does not declare, so only probe one that exists.
         if (ctx.device.bram if other == 'bram' else ctx.device.uram) is not None:
             o_avail, _, _, o_label = _pl_pool(ctx, other)
-            o_needed = _stream_buffer_blocks(ctx, other, n_ifm, n_ofm, ifm_per_stream, ofm_per_stream)
+            o_needed = _stream_buffer_blocks(ctx, other, ifm_banks, ofm_banks)
             if o_needed <= o_avail:
                 hint = f" PLMemory='{other}' would fit ({o_needed}/{o_avail} {o_label}); try that."
         raise RuntimeError(

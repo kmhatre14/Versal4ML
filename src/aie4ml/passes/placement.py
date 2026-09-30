@@ -221,28 +221,11 @@ def _coerce_rect(footprint: Any) -> Rect:
         h=h,
     )
 
-    # Preserve the old dense-like bank-conflict spacing by default.
-    default_keepout_left = 1 if input_face.side == 'left' else 0
-
-    # Single-tile kernels (attention score/ctx matmuls, softmax) otherwise pack
-    # densely into ONE column; that over-subscribes the column's stream switches
-    # and makes the AIE router fail to find a legal solution (aiecompiler 35-3166).
-    # A 1-row vertical keepout forces the placer to spread them across the (mostly
-    # empty) array so each gets routing channels. Multi-row kernels already span
-    # rows and pack less densely, so they skip this — and a full-height LayerNorm
-    # cascade (h == device rows) MUST NOT get vertical keepout or it becomes
-    # unplaceable. Overridable per-kernel via the footprint's keepout_top/bottom.
-    default_keepout_v = 1 if h == 1 else 0
-
     return Rect(
         w=w,
         h=h,
         input_face=input_face,
         output_face=output_face,
-        keepout_left=int(extras.get('keepout_left', default_keepout_left)),
-        keepout_right=int(extras.get('keepout_right', 0)),
-        keepout_top=int(extras.get('keepout_top', default_keepout_v)),
-        keepout_bottom=int(extras.get('keepout_bottom', default_keepout_v)),
         extras=extras,
     )
 
@@ -634,12 +617,11 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
             raise RuntimeError(f'{node.name}: kernel variant did not provide a footprint.')
 
         rect = _coerce_rect(footprint)
-        # Opt-in: drop the vertical keepout on attention head kernels (see DeviceSpec).
-        if not ctx.device.attention_vertical_keepout and node.op_type in ('matmul', 'softmax'):
-            rect.keepout_top = rect.keepout_bottom = 0
-        # Opt-in: drop it on the single-row Dense / elementwise Add kernels too.
-        if not ctx.device.dense_vertical_keepout and node.op_type in ('dense', 'add'):
-            rect.keepout_top = rect.keepout_bottom = 0
+        rect.buffer_locations = lambda anchor_row, inst=inst, node=node: inst.variant.buffer_locations(
+            node, inst.config, int(anchor_row) + row_offset
+        )
+        if rect.extras.get('row_parity') is not None:
+            rect.extras['row_parity'] = (int(rect.extras['row_parity']) - row_offset) % 2
 
         placement_hint = _placement_hint(ctx, node)
         anchor: Optional[Tuple[int, int]] = None
@@ -1133,42 +1115,11 @@ def _bnb_place_graph(
     dfs(dict(preplaced))
 
     if len(best) != len(graph.specs):
-        reason = _infeasibility_reason(graph, W, H)
         if budget_exhausted:
-            raise PlacementInfeasibleError(
-                f'No feasible placement found within search budget ({max_states} states).{reason}'
-            )
-        raise PlacementInfeasibleError(f'No feasible placement found for the given graph and device.{reason}')
+            raise PlacementInfeasibleError(f'No feasible placement found within search budget ({max_states} states).')
+        raise PlacementInfeasibleError('No feasible placement found for the given graph and device.')
 
     return best
-
-
-def _infeasibility_reason(graph: GraphSpec, W: int, H: int) -> str:
-    """Say whether the array is simply too small, or the search merely gave up.
-
-    Without this, a graph that cannot possibly fit and one that just exhausted the
-    state budget report the same message, and the only way to tell them apart is to
-    re-run with a bigger budget.
-    """
-    cells = sum(int(s.rect.w) * int(s.rect.h) for s in graph.specs.values())
-    columns = sum(int(s.rect.w) + int(s.rect.keepout_left) + int(s.rect.keepout_right) for s in graph.specs.values())
-    too_wide = sorted(
-        (s.name for s in graph.specs.values() if int(s.rect.w) > W or int(s.rect.h) > H),
-    )
-    detail = (
-        f' Demand: {len(graph.specs)} kernels, {cells} cores '
-        f'({columns} core-columns incl. keepout) on a {W}x{H} grid = {W * H} cores.'
-    )
-    if too_wide:
-        detail += f' These kernels do not fit the grid at all: {", ".join(too_wide[:5])}.'
-    elif cells > W * H:
-        detail += ' The graph cannot fit at any placement: reduce cascade widths or the sequence length.'
-    else:
-        detail += (
-            ' The graph fits on area, so this is a search failure: raise max_states, or widen the array '
-            'with a lower column_start.'
-        )
-    return detail
 
 
 def _place_graph_with_fallback(
@@ -1189,80 +1140,10 @@ def _place_graph_with_fallback(
     except PlacementInfeasibleError:
         log.warning(
             'AIE placement: bounded search (candidate_limit=%d) found no feasible placement; '
-            'trying MILP packing.',
+            'retrying with exact search.',
             candidate_limit,
         )
-    placed = _milp_place_graph(graph, W, H, mu)
-    if placed is not None:
-        return placed
-    log.warning('AIE placement: MILP packing found no placement; retrying with exact search.')
-    return _bnb_place_graph(graph, W, H, lam, mu, None, heuristics, max_states)
-
-
-def _milp_place_graph(graph: GraphSpec, W: int, H: int, mu: float, time_limit: float = 300.0):
-    """Place every kernel at once as an exact packing MILP; None if infeasible or timed out.
-
-    One binary per (kernel, position); each grid cell is covered by at most one
-    keepout-expanded box, which is exactly "no pair conflicts" under _rects_conflict.
-    The direct-left-bank-reuse exemption is not modelled, so this is slightly stricter
-    than _feasible and every solution it returns is legal. The DFS dies on tightly
-    packed graphs because it commits kernels one at a time; this sees the whole grid.
-
-    ponytail: wire cost is approximated by pulling each kernel toward a column set by
-    its topological rank (keeps layers flowing left to right), not by true edge lengths.
-    Swap in per-edge |dx| variables if routing suffers.
-    """
-    import numpy as np
-    from scipy.optimize import Bounds, LinearConstraint, milp
-    from scipy.sparse import coo_matrix
-
-    names = list(graph.order)
-    last = max(1, len(names) - 1)
-    cands: List[Placed] = []
-    rows: List[int] = []
-    cols: List[int] = []
-    cost: List[float] = []
-    for k, name in enumerate(names):
-        spec = graph.specs[name]
-        if spec.anchor is not None:
-            positions = [spec.anchor]
-        else:
-            x0, x1 = spec.x_range or (0, W - spec.rect.w)
-            y0, y1 = spec.y_range or (0, H - spec.rect.h)
-            positions = [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
-        target_x = k / last * (W - spec.rect.w)
-        for x, y in positions:
-            p = Placed(name=name, x=x, y=y, rect=spec.rect)
-            if not _in_bounds(p, W, H):
-                continue
-            j = len(cands)
-            cands.append(p)
-            cost.append(abs(x - target_x) + mu * y)
-            bx0, bx1, by0, by1 = _expanded_box(p)
-            for cx in range(bx0, min(bx1, W - 1) + 1):
-                for cy in range(by0, min(by1, H - 1) + 1):
-                    rows.append(cx * H + cy)
-                    cols.append(j)
-            rows.append(W * H + k)  # assignment row: kernel k placed exactly once
-            cols.append(j)
-    if not cands:
-        return None
-
-    n_rows = W * H + len(names)
-    A = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_rows, len(cands))).tocsr()
-    lb = np.r_[np.zeros(W * H), np.ones(len(names))]
-    ub = np.ones(n_rows)
-    res = milp(
-        np.asarray(cost),
-        constraints=LinearConstraint(A, lb, ub),
-        integrality=np.ones(len(cands)),
-        bounds=Bounds(0, 1),
-        options={'time_limit': time_limit},
-    )
-    if res.x is None:
-        log.warning('AIE placement: MILP packing: %s', res.message)
-        return None
-    return {cands[j].name: cands[j] for j in np.flatnonzero(res.x > 0.5)}
+        return _bnb_place_graph(graph, W, H, lam, mu, None, heuristics, max_states)
 
 
 def _place_disjoint_fanout(
@@ -1440,7 +1321,7 @@ class PlaceKernels(AIEPass):
         lam: float = 1.0,
         mu: float = 0.05,
         candidate_limit: Optional[int] = 64,
-        max_states: Optional[int] = 400000,
+        max_states: Optional[int] = 50000,
         low_row_weight: float = 0.05,
         rightward_progress_weight: float = 0.25,
     ):

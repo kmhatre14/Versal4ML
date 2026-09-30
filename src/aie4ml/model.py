@@ -93,19 +93,10 @@ class AIEModel:
         quantize_in / dequantize_out: convert inputs to and outputs from the ports' fixed-point types.
         aie_profile: aiesim with per-kernel profiling, for report(); slower.
         """
-        ctx = self.context
-        output_dir = ctx.project_config.output_dir
-        if not output_dir.exists():
-            raise FileNotFoundError(
-                f'Output directory "{output_dir}" does not exist. Run write() and compile() before predicting.'
-            )
-
-        self._ensure_runtime_plan()
-
         # A PL layer offload cuts the AIE graph, adding PLIO ports that only a PL kernel drives. The
         # AIE-only simulators cannot feed or drain those, so the array alone cannot produce a correct
         # result -- fail loudly rather than return quietly wrong numbers.
-        pl_cuts = ctx.ir.physical.plan.get('pl_cuts') or []
+        pl_cuts = (self.context.ir.physical.plan or {}).get('pl_cuts') or []
         if pl_cuts:
             offloaded = ', '.join(str(cut.get('source_layer', '?')) for cut in pl_cuts)
             raise NotImplementedError(
@@ -113,12 +104,6 @@ class AIEModel:
                 'graph cut routes data out to a PL kernel and back, and the AIE simulators have no '
                 "PL. Verify on hardware instead: build(make_target='hw_emu') or build()."
             )
-
-        layout = build_io_layout(self)
-        iterations = int(ctx.aie_config['Iterations'])
-        plio_width = ctx.device.plio_width_bits
-        prepared_inputs = prepare_inputs(layout, X, iterations=iterations, quantize=quantize_in)
-        write_input_files(output_dir, layout, prepared_inputs, plio_width_bits=plio_width)
 
         sim_key = simulator.lower()
         if sim_key == 'x86':
