@@ -188,7 +188,7 @@ class AIEBackend(Backend):
         plio_width_bits=None,
         pl_clock_freq_mhz=None,
         pl_compute_clock_freq_mhz=None,
-        batch_size=8,
+        batch_size=1,
         iterations=8,
         column_start=None,
         row_start=None,
@@ -270,6 +270,7 @@ class AIEBackend(Backend):
                 **({'ComputeDtype': compute_dtype} if compute_dtype else {}),
                 **({'TraceIR': True} if trace_ir else {}),
             },
+            'BatchSize': int(batch_size),
             'HLSConfig': {},
             'WriterConfig': {
                 'Namespace': namespace,

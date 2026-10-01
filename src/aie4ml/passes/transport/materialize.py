@@ -3,32 +3,27 @@
 
 from __future__ import annotations
 
-from math import prod
 from dataclasses import asdict
+from math import prod
 from typing import Any, Dict, List
 
 from ...aie_types import AIEDataType
 from ...ir import get_backend_context
 from ...op_impls.common_types import PORT_KIND_STREAM
-from ...op_impls.utils import STORAGE_LAYOUT_LINEAR, STORAGE_LAYOUT_MICROTILED, staging_tile_shape
+from ...op_impls.utils import STORAGE_LAYOUT_LINEAR, staging_tile_shape
 from ..base import AIEPass
 from ..shared_buffer import DMA, SHARED_MEMORY, STREAM, location_problem, pinned_locations, static_problem
 from ..utils import sanitize_identifier
 from .boundary import (
+    direct_boundary_access,
     graph_input_port_descriptor,
     graph_input_writer_port_descriptor,
-    host_offsets,
-    host_visible_input_staging,
     require_linear_stream_staging,
     row_band_descriptor,
 )
 from .collect import TransportCollector
-from .descriptors import (
-    boundary_access_descriptor,
-    describes_natural_order,
-    localize_descriptor,
-    localized_graph_io_descriptor,
-)
+from .descriptors import describes_natural_order
+from .layout import host_layout, port_layout
 from .model import EdgeEntry
 
 
@@ -153,11 +148,6 @@ class _MemoryPlanMaterializer:
             return
         if realization != 'memtile':
             raise RuntimeError(f'{entry.logical_tensor}: unsupported transport realization {realization!r}.')
-        graph_input_generic = entry.producer.node is None and entry.graph_input is not None
-        if not graph_input_generic and (
-            entry.unit.dimension is None or entry.unit.port_stride is None or entry.unit.dimension_size is None
-        ):
-            raise RuntimeError(f'{entry.logical_tensor}: missing shard metadata; run port-limit legalization first.')
         self._emit_memtile(entry, p_ports, c_ports)
 
     def _route(self, entry: EdgeEntry) -> str:
@@ -214,7 +204,6 @@ class _MemoryPlanMaterializer:
             endpoint = f'{consumer_id}.{consumer.group}[{int(consumer_port)}]'
             staging = graph_input_writer_port_descriptor(entry, int(graph_port))
             descriptor = graph_input_port_descriptor(entry, int(graph_port))
-            self._localize_direct_descriptor(descriptor)
 
             self.direct_edges.append(
                 {
@@ -229,13 +218,9 @@ class _MemoryPlanMaterializer:
                 # neither does a transfer that already moves the buffer in its own order.
                 # A padded microtiled buffer takes only the logical rows the PLIO carries, as its output does;
                 # left to walk the whole buffer, the DMA would wait for rows the host never sends.
-                padded = int(prod(staging_tile_shape(descriptor))) != int(prod(staging['io_tiling_dimension']))
-                descriptor = boundary_access_descriptor(
-                    descriptor,
-                    element_bits=int(element.width),
-                    project_to_io_boundary=padded and descriptor.get('storage_layout') == STORAGE_LAYOUT_MICROTILED,
+                descriptor, transfer = direct_boundary_access(
+                    descriptor, staging['io_tiling_dimension'], element_bits=int(element.width), output=False
                 )
-                transfer = descriptor.pop('transfer_shape', None)
                 if transfer is not None:
                     staging['tiling_dimension'] = [int(value) for value in transfer]  # the host pads to it
                 if not describes_natural_order(descriptor):
@@ -268,12 +253,9 @@ class _MemoryPlanMaterializer:
 
         for producer_port in producer_ports:
             endpoint = f'{producer_id}.{producer.group}[{int(producer_port)}]'
-            base = inst.variant.describe_output_staging(
-                producer.node, inst.config, producer.tensor, int(producer_port), None
-            )
+            base = inst.variant.describe_output_staging(producer.node, inst.config, producer.tensor, int(producer_port))
             staging = _host_visible_output_staging(base, stream=stream)
             descriptor = dict(base)
-            self._localize_direct_descriptor(descriptor)
             graph_port = self._next_graph_output_port
             self._next_graph_output_port += 1
 
@@ -287,16 +269,12 @@ class _MemoryPlanMaterializer:
             if stream:
                 require_linear_stream_staging(entry.logical_tensor, descriptor)
             else:
-                elements = int(prod(staging_tile_shape(descriptor)))
-                logical_elements = int(prod(int(value) for value in staging['io_tiling_dimension']))
-                descriptor = boundary_access_descriptor(
-                    descriptor,
-                    element_bits=int(element.width),
-                    project_to_io_boundary=logical_elements != elements,
+                descriptor, transfer = direct_boundary_access(
+                    descriptor, staging['io_tiling_dimension'], element_bits=int(element.width), output=True
                 )
                 # What the PLIO carries per iteration: the projected transfer (logical rows, columns
                 # rounded up to the microtile) or the whole tile; the host trims to io_tiling.
-                transfer = descriptor.pop('transfer_shape', None) or list(staging['tiling_dimension'])
+                transfer = transfer or list(staging['tiling_dimension'])
                 if int(prod(transfer)) != int(prod(staging_tile_shape(descriptor))):
                     raise RuntimeError(f'{entry.logical_tensor}: boundary DMA transfer does not match its descriptor.')
                 staging['tiling_dimension'] = [int(value) for value in transfer]
@@ -326,183 +304,149 @@ class _MemoryPlanMaterializer:
     # ------------------------------------------------------------------
 
     def _emit_memtile(self, entry, p_ports, c_ports):
-        unit = entry.unit
-        if entry.producer.node:
-            inst = self._kernel_inst(entry.producer.node)
-            first_port = int(unit.producer_ports[0])
-            base = inst.variant.describe_output_staging(
-                entry.producer.node, inst.config, entry.producer.tensor, first_port, None
-            )
-            localize_descriptor(base, entry.producer.offset_base, entry.producer.buffer_dimension)
-            shard_dim = int(unit.dimension)
-            port_stride = int(unit.port_stride)
-            unit_base_dim0 = int(unit.dimension_base)
-            full_dims = list(base['buffer_dimension'])
-            buf_dims = list(full_dims)
-            buf_dims[shard_dim] = int(unit.dimension_size)
-        else:
-            if entry.graph_input is not None:
-                base = graph_input_port_descriptor(entry, p_ports[0])
-                buf_dims = list(unit.buffer_dimension)
+        """One memory-tile buffer: it holds, plainly, the part of the tensor its unit's walks visit, and every port --
+        a kernel's or the host's -- walks it in the order of its own layout."""
+        producer = entry.producer
+        writers = []  # (port, staging, layout)
+        for port in p_ports:
+            if producer.node is None:
+                staging = graph_input_writer_port_descriptor(entry, port)
+                # A row-complete cut-in can have more writers (row bands) than reader ports; those writers
+                # have no reader-port descriptor, so their own descriptor gives the data they hold.
+                held = (
+                    graph_input_port_descriptor(entry, port)
+                    if int(port) in entry.graph_input.port_descriptors
+                    else staging
+                )
+                writers.append((port, staging, host_layout(held)))
             else:
-                base = self._graph_input_writer_descriptor(entry)
-                shard_dim = int(unit.dimension)
-                port_stride = int(unit.port_stride)
-                unit_base_dim0 = int(unit.dimension_base)
-                full_dims = list(base['buffer_dimension'])
-                buf_dims = list(full_dims)
-                buf_dims[shard_dim] = int(unit.dimension_size)
+                inst = self._kernel_inst(producer.node)
+                staging = inst.variant.describe_output_staging(producer.node, inst.config, producer.tensor, port)
+                writers.append((port, staging, port_layout(staging).shifted(producer.offset_base)))
+        readers = []  # (port, staging, layout, zero padding)
+        if entry.consumers:
+            consumer = entry.single_consumer()
+            inst = self._kernel_inst(consumer.node)
+            for port in c_ports:
+                staging = inst.variant.describe_input_staging(
+                    consumer.node, inst.config, consumer.tensor, port, producer.node
+                )
+                # A reader that fills its own border takes its padding as it finds it.
+                layout = port_layout(staging).shifted(consumer.offset_base)
+                readers.append((port, staging, layout, 'boundary_dimension' in staging))
+        if entry.graph_output:
+            inst = self._kernel_inst(producer.node)
+            for port in p_ports:
+                base = inst.variant.describe_output_staging(producer.node, inst.config, producer.tensor, port)
+                staging = {**self._graph_output_staging(entry, port), 'access': 'read'}
+                readers.append((port, staging, host_layout(base, staging['tiling_dimension']), True))
 
+        # The buffer holds every coordinate its walks visit: none reads or writes past it.
+        spans = [layout.span() for _, _, layout in writers] + [layout.span() for _, _, layout, _ in readers]
+        box_start = [min(span[axis][0] for span in spans) for axis in range(len(spans[0]))]
+        box_shape = [max(span[axis][1] for span in spans) - start for axis, start in enumerate(box_start)]
+        element = self._buffer_dtype(entry)
         name = self._next_buffer_name(entry)
         buffer = {
             'name': name,
-            'dimension': buf_dims,
+            'dimension': box_shape,
             'num_buffers': int(getattr(self.device, 'shared_buffer_num_buffers', 2)),
-            'ctype': self._buffer_ctype(entry),
+            'ctype': element.c_type,
             'writers': [],
             'readers': [],
             'tensor': entry.logical_tensor,
         }
 
-        base_p = p_ports[0]
-        for slot, p in enumerate(p_ports):
-            if entry.producer.node is None:
-                # PL-cut input: mirror the cut-output read -- write complete rows (batch-split) so the
-                # whole-row layout the reduction PL op produced is reassembled for the AIE consumer.
-                if entry.graph_input is not None:
-                    desc = localized_graph_io_descriptor(
-                        graph_input_writer_port_descriptor(entry, int(p)),
-                        list(unit.offset_base),
-                        list(buf_dims),
-                    )
-                    if self._needs_row_join(entry.logical_tensor, desc, len(p_ports)):
-                        desc = self._cut_row_join_descriptor(desc, buf_dims, slot, len(p_ports), 'write')
-                else:
-                    desc = self._graph_input_writer_descriptor(entry)
-                    desc['buffer_dimension'] = list(buf_dims)
-                    if self._needs_row_join(entry.logical_tensor, desc, len(p_ports)):
-                        desc = self._cut_row_join_descriptor(desc, buf_dims, slot, len(p_ports), 'write')
-                    else:
-                        desc['offset'][shard_dim] = (int(p) - int(base_p)) * int(port_stride)
-                self._max_graph_input_port = max(self._max_graph_input_port, int(p))
-            else:
-                inst = self._kernel_inst(entry.producer.node)
-                desc = inst.variant.describe_output_staging(
-                    entry.producer.node, inst.config, entry.producer.tensor, p, buf_dims
-                )
-                localize_descriptor(desc, entry.producer.offset_base, entry.producer.buffer_dimension)
-                desc['buffer_dimension'] = list(buf_dims)
-                desc['offset'][shard_dim] -= int(unit_base_dim0)
-
-            source_type, source_endpoint = self._producer_endpoint_meta(entry.producer.node, entry.producer.group, p)
-            producer_name = entry.producer.node.name if entry.producer.node else 'graph input'
-            _assert_descriptor_fits(desc, buf_dims, f"writer port {int(p)} of {producer_name!r}", entry.logical_tensor)
+        for slot, (port, staging, layout) in enumerate(writers):
+            desc = {**staging, **layout.walk(box_start, box_shape)}
+            # PL-cut input whose PL op reduces over features (softmax / LayerNorm): the PL kernel
+            # emits COMPLETE rows per stream, so each writer fills a row band (batch-split), not a
+            # feature slice, and the memtile reassembles the whole-row layout for the AIE consumer.
+            if producer.node is None and self._needs_row_join(entry.logical_tensor, desc, len(writers)):
+                desc = self._cut_row_join_descriptor(desc, box_shape, slot, len(writers), 'write')
+            source_type, source_endpoint = self._producer_endpoint_meta(producer.node, producer.group, port)
             buffer['writers'].append(
                 {
-                    'source': self._producer_endpoint(entry.producer.node, entry.producer.group, p),
+                    'source': self._producer_endpoint(producer.node, producer.group, port),
                     'source_type': source_type,
                     'source_endpoint': source_endpoint,
                     'target': f'{name}.in[{slot}]',
                     'descriptor': desc,
-                    'staging': self._graph_input_staging(entry, int(p)) if entry.producer.node is None else None,
-                    'dtype': self._graph_input_dtype(entry).to_dict() if entry.producer.node is None else None,
+                    'staging': staging if producer.node is None else None,
+                    'dtype': element.to_dict() if producer.node is None else None,
                 }
             )
-            if entry.producer.node is None:
+            if producer.node is None:
+                self._max_graph_input_port = max(self._max_graph_input_port, int(port))
                 self.io_ports.append(
                     {
                         'direction': 'input',
-                        'port': int(p),
+                        'port': int(port),
                         'tensor': entry.logical_tensor,
                         'endpoint': f'{name}.in[{slot}]',
                         'descriptor': desc,
-                        'staging': buffer['writers'][-1]['staging'],
-                        'dtype': buffer['writers'][-1]['dtype'],
+                        'staging': staging,
+                        'dtype': element.to_dict(),
                     }
                 )
 
-        if entry.consumers:
-            consumer = entry.single_consumer()
-            for local_out, i in enumerate(c_ports):
-                if entry.producer.node is None and entry.graph_input is not None:
-                    desc = localized_graph_io_descriptor(
-                        graph_input_port_descriptor(entry, int(base_p + local_out)),
-                        list(unit.offset_base),
-                        list(buf_dims),
-                    )
-                else:
-                    inst = self._kernel_inst(consumer.node)
-                    desc = inst.variant.describe_input_staging(
-                        consumer.node, inst.config, consumer.tensor, i, buf_dims, entry.producer.node
-                    )
-                    localize_descriptor(desc, consumer.offset_base, buf_dims)
-                    desc['buffer_dimension'] = list(buf_dims)
-                    desc['offset'][shard_dim] -= int(unit_base_dim0)
-                    if int(unit.count) > 1:
-                        desc['boundary_dimension'] = list(buf_dims)
-
-                _assert_descriptor_fits(
-                    desc, buf_dims, f"reader port {int(i)} of {consumer.node.name!r}", entry.logical_tensor
-                )
+        word = 32 // int(element.width)
+        n_consumer_readers = len(c_ports) if entry.consumers else 0
+        for slot, (port, staging, layout, zeros) in enumerate(readers):
+            desc = {**staging, **layout.walk(box_start, box_shape, zero_padding=zeros, word=word)}
+            if entry.consumers:
+                consumer = entry.single_consumer()
                 buffer['readers'].append(
                     {
-                        'source': f'{name}.out[{local_out}]',
-                        'target': (f'{sanitize_identifier(consumer.node.name)}.' f'{consumer.group}[{i}]'),
+                        'source': f'{name}.out[{slot}]',
+                        'target': f'{sanitize_identifier(consumer.node.name)}.{consumer.group}[{port}]',
                         'target_type': 'op_impl',
                         'target_endpoint': {
                             'op_impl': consumer.node.name,
                             'op_impl_id': sanitize_identifier(consumer.node.name),
                             'group': consumer.group,
-                            'port': int(i),
+                            'port': int(port),
                         },
                         'descriptor': desc,
                     }
                 )
-
-        if entry.graph_output:
-            reader_base = len(buffer['readers'])
-            for slot, local_port in enumerate(p_ports):
-                graph_port = self._next_graph_output_port
-                self._next_graph_output_port += 1
-                desc = self._graph_output_reader_descriptor(
-                    entry, local_port, buf_dims, unit_base_dim0=unit_base_dim0,
-                    slot=slot, n_ports=len(p_ports),
-                )
-                buffer['readers'].append(
-                    {
-                        'source': f'{name}.out[{reader_base + slot}]',
-                        'target': f'ofm[{graph_port}]',
-                        'target_type': 'plio',
-                        'target_endpoint': {'name': 'ofm', 'port': int(graph_port), 'op_impl_port': int(local_port)},
-                        'descriptor': desc,
-                        'staging': self._graph_output_staging(entry, int(local_port)),
-                        'dtype': self._graph_output_dtype(entry).to_dict(),
-                    }
-                )
-                self.io_ports.append(
-                    {
-                        'direction': 'output',
-                        'port': int(graph_port),
-                        'tensor': entry.logical_tensor,
-                        'endpoint': f'{name}.out[{reader_base + slot}]',
-                        'descriptor': desc,
-                        'staging': buffer['readers'][-1]['staging'],
-                        'dtype': buffer['readers'][-1]['dtype'],
-                    }
-                )
+                continue
+            # PL-cut output feeding a REDUCTION op that is currently FEATURE-split: deliver complete
+            # rows (batch-split) so a per-stream PL op sees whole rows. Elementwise and already
+            # batch-split cuts keep their default walk (see _needs_row_join).
+            out_slot = slot - n_consumer_readers
+            if self._needs_row_join(entry.logical_tensor, desc, len(p_ports)):
+                desc = self._cut_row_join_descriptor(desc, box_shape, out_slot, len(p_ports), 'read')
+            graph_port = self._next_graph_output_port
+            self._next_graph_output_port += 1
+            buffer['readers'].append(
+                {
+                    'source': f'{name}.out[{slot}]',
+                    'target': f'ofm[{graph_port}]',
+                    'target_type': 'plio',
+                    'target_endpoint': {'name': 'ofm', 'port': int(graph_port), 'op_impl_port': int(port)},
+                    'descriptor': desc,
+                    'staging': self._graph_output_staging(entry, int(port)),
+                    'dtype': element.to_dict(),
+                }
+            )
+            self.io_ports.append(
+                {
+                    'direction': 'output',
+                    'port': int(graph_port),
+                    'tensor': entry.logical_tensor,
+                    'endpoint': f'{name}.out[{slot}]',
+                    'descriptor': desc,
+                    'staging': buffer['readers'][-1]['staging'],
+                    'dtype': element.to_dict(),
+                }
+            )
 
         self.buffers.append(buffer)
 
-    # -------------------------------------------------------------------------
-    # Graph IO descriptors
-    # -------------------------------------------------------------------------
-
-    def _graph_input_writer_descriptor(self, entry: EdgeEntry) -> Dict[str, Any]:
-        consumer = entry.single_consumer()
-        inst = self._kernel_inst(consumer.node)
-        port = int(consumer.selected_ports(inst.ports.inputs[consumer.tensor].count)[0])
-        base = inst.variant.describe_input_staging(consumer.node, inst.config, consumer.tensor, port, None, None)
-        return host_visible_input_staging(base, offset=[0 for _ in base['io_tiling_dimension']])
+    # ------------------------------------------------------------------
+    # PL-cut row join
+    # ------------------------------------------------------------------
 
     def _row_join_tensors(self):
         """Cut boundary tensors (both legs) whose op reduces over features -> the PL kernel needs
@@ -530,83 +474,8 @@ class _MemoryPlanMaterializer:
 
     @staticmethod
     def _cut_row_join_descriptor(base, buf_dims, slot, n_ports, access) -> Dict[str, Any]:
-        """Batch-split (row-complete) access for a PL-cut boundary buffer (see row_band_descriptor).
-        Reproduces, generically, the hand edit in proj_softmax_pl_merge/src/graph_plan.h."""
-        return row_band_descriptor(base, buf_dims, slot, n_ports, access)
-
-    def _row_join_tensors(self):
-        """Cut boundary tensors (both legs) whose op reduces over features -> the PL kernel needs
-        complete rows, so the cut must be delivered batch-split (row-complete)."""
-        return {
-            t
-            for cut in self.ctx.ir.logical.pl_cuts
-            if cut.reduces_features
-            for t in (*cut.cut_out_tensors, cut.cut_in_tensor)
-        }
-
-    def _needs_row_join(self, tensor_name, base, n_ports) -> bool:
-        """True only when this cut boundary must be flipped to batch-split: (1) the op reduces over
-        features, (2) the tensor is actually split across >1 port, AND (3) the current layout is a
-        FEATURE split (slice axis == inner/feature). A layout that is already batch-split is left
-        alone. If the descriptor omits the axis roles (some graph-IO descriptors do), fall back to
-        (1)+(2) -- a reduction cut still needs the join."""
-        if int(n_ports) <= 1 or tensor_name not in self._row_join_tensors():
-            return False
-        slice_dim = base.get('slice_dimension')
-        inner = base.get('inner_dimension')
-        if slice_dim is None or inner is None:
-            return True
-        return int(slice_dim) == int(inner)
-
-    @staticmethod
-    def _cut_row_join_descriptor(base, buf_dims, slot, n_ports, access) -> Dict[str, Any]:
-        """Batch-split (row-complete) access for a PL-cut boundary buffer (see row_band_descriptor).
-        Reproduces, generically, the hand edit in proj_softmax_pl_merge/src/graph_plan.h."""
-        return row_band_descriptor(base, buf_dims, slot, n_ports, access)
-
-    def _graph_output_reader_descriptor(
-        self,
-        entry: EdgeEntry,
-        port: int,
-        buf_dims: List[int],
-        unit_base_dim0: int,
-        slot: int = 0,
-        n_ports: int = 1,
-    ) -> Dict[str, Any]:
-        producer = entry.producer
-        inst = self._kernel_inst(producer.node)
-        base = inst.variant.describe_output_staging(producer.node, inst.config, producer.tensor, port, buf_dims)
-        # PL-cut output feeding a REDUCTION op that is currently FEATURE-split: deliver complete rows
-        # (batch-split) so a per-stream PL op sees whole rows. Elementwise / already-batch-split cuts
-        # keep their default layout (see _needs_row_join).
-        if self._needs_row_join(entry.logical_tensor, base, n_ports):
-            return self._cut_row_join_descriptor(base, buf_dims, slot, n_ports, 'read')
-        shard_dim = int(base['slice_dimension'])
-        io_tile = list(base['io_tiling_dimension'])
-        io_boundary = list(base['io_boundary_dimension'])
-
-        offset = list(base['offset'])
-        offset[shard_dim] -= int(unit_base_dim0)
-        boundary = list(io_boundary)
-        boundary[shard_dim] = min(int(buf_dims[shard_dim]), max(0, int(io_boundary[shard_dim]) - int(unit_base_dim0)))
-        inner = int(base['inner_dimension'])
-        tile = self._whole_beats(entry, io_tile, inner)
-        # The boundary is a buffer coordinate the DMA zero-fills past; it too ends on a whole word.
-        word = 32 // int(self._graph_output_dtype(entry).width)
-        boundary[inner] = min(int(buf_dims[inner]), -(-int(boundary[inner]) // word) * word)
-        return {
-            'access': 'read',
-            'storage_layout': STORAGE_LAYOUT_LINEAR,
-            'buffer_dimension': list(buf_dims),
-            'tiling_dimension': tile,
-            'io_tiling_dimension': list(io_tile),
-            'io_boundary_dimension': list(io_boundary),
-            'offset': offset,
-            'boundary_dimension': boundary,
-            'slice_dimension': int(base['slice_dimension']),
-            'inner_dimension': int(base['inner_dimension']),
-            'outer_dimension': int(base['outer_dimension']),
-        }
+        """Batch-split (row-complete) access for a PL-cut boundary buffer (see row_band_descriptor)."""
+        return row_band_descriptor(base, list(buf_dims), slot, n_ports, access)
 
     # ------------------------------------------------------------------
     # Utilities
@@ -644,28 +513,14 @@ class _MemoryPlanMaterializer:
             )
         return role
 
-    def _buffer_ctype(self, entry):
-        if entry.producer.node is None:
-            dtype = self._graph_input_dtype(entry)
-        else:
-            dtype = self._graph_output_dtype(entry)
-        return dtype.c_type
+    def _buffer_dtype(self, entry) -> AIEDataType:
+        return self._graph_input_dtype(entry) if entry.producer.node is None else self._graph_output_dtype(entry)
 
     def _graph_input_dtype(self, entry: EdgeEntry) -> AIEDataType:
         consumer = entry.single_consumer()
         inst = self._kernel_inst(consumer.node)
         role = self._graph_input_role(entry)
         return inst.variant.input_precision(inst.config, role)
-
-    def _graph_input_staging(self, entry: EdgeEntry, port: int) -> Dict[str, Any]:
-        if entry.graph_input is not None:
-            return graph_input_writer_port_descriptor(entry, int(port))
-        desc = self._graph_input_writer_descriptor(entry)
-        shard_dim = int(entry.unit.dimension)
-        port_stride = int(entry.unit.port_stride)
-        tensor_local_port = int(port) - int(entry.unit.producer_tensor_port_base)
-        desc['offset'][shard_dim] = int(tensor_local_port) * int(port_stride)
-        return desc
 
     def _graph_output_dtype(self, entry: EdgeEntry) -> AIEDataType:
         producer = entry.producer
@@ -675,7 +530,7 @@ class _MemoryPlanMaterializer:
     def _graph_output_staging(self, entry: EdgeEntry, port: int) -> Dict[str, Any]:
         producer = entry.producer
         inst = self._kernel_inst(producer.node)
-        base = inst.variant.describe_output_staging(producer.node, inst.config, producer.tensor, port, None)
+        base = inst.variant.describe_output_staging(producer.node, inst.config, producer.tensor, port)
         staging = _host_visible_output_staging(base)
         staging['tiling_dimension'] = self._whole_beats(
             entry, staging['tiling_dimension'], int(base['inner_dimension'])
@@ -706,40 +561,6 @@ class _MemoryPlanMaterializer:
         stem = f'buffer_{base}{suffix}'
         return stem if idx == 1 else f'{stem}_{idx}'
 
-    @staticmethod
-    def _localize_direct_descriptor(descriptor: Dict[str, Any]) -> None:
-        dimensions = staging_tile_shape(descriptor)
-        offset = tuple(int(value) for value in descriptor['offset'])
-        localize_descriptor(descriptor, offset, dimensions)
-
-
-def _assert_descriptor_fits(desc: Dict[str, Any], buf_dims: List[int], who: str, tensor: str) -> None:
-    """Reject a port descriptor whose DMA window addresses past the end of the buffer.
-
-    A port's window is offset + (stride * wrap) per dimension. A resolver that pads a
-    per-port slice up to a vector alignment strides by the *padded* slice, so the last
-    port can run off a buffer that was sized by the (unpadded) producer -- which
-    aiecompiler only reports far downstream as an unroutable BD repetition (77-23426).
-    Descriptors without a tile_traversal (graph IO) address one element per dim.
-    """
-    offsets = [int(x) for x in desc.get('offset', ())]
-    extents = [1] * len(offsets)
-    for item in desc.get('tile_traversal', ()) or ():
-        dim = int(item.get('dimension', -1))
-        if 0 <= dim < len(extents):
-            extents[dim] = int(item.get('stride', 1)) * int(item.get('wrap', 1))
-
-    for dim, (offset, extent) in enumerate(zip(offsets, extents)):
-        if dim >= len(buf_dims):
-            continue
-        if offset + extent > int(buf_dims[dim]):
-            raise ValueError(
-                f'{tensor}: {who} addresses [{offset}, {offset + extent}) on buffer dimension {dim}, '
-                f'which is only {int(buf_dims[dim])} long. The per-port slice is padded up to a vector '
-                f'alignment but the buffer is not, so the ports overrun it. Pad the axis to a length '
-                f'whose port split is aligned, or re-stage the producer to match.'
-            )
-
 
 def _legalize_collected_entries(ctx, state):
     ctx.ir.physical.plan = {'_memory_plan_state': state}
@@ -769,7 +590,7 @@ def _host_visible_output_staging(base: Dict[str, Any], *, stream: bool = False) 
 
     desc = dict(base)
     desc['buffer_dimension'] = list(base['io_boundary_dimension'])
-    desc['offset'] = host_offsets(base)
+    desc['offset'] = list(base['offset'])
     desc['logical_origin'] = list(base['logical_origin'])
     desc['tiling_dimension'] = list(base['tiling_dimension'] if stream else base['io_tiling_dimension'])
     desc['storage_layout'] = STORAGE_LAYOUT_LINEAR

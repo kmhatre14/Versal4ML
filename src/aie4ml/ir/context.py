@@ -38,6 +38,19 @@ class RamPool:
     width_bits: int
 
 
+@dataclass(frozen=True)
+class DmaSpec:
+    """One kind of DMA, as its architecture manual documents it: its buffer descriptors, split into pools by
+    channel parity when `bd_pools` is 2, its channels each way (S2MM in, MM2S out), the axes one BD walks, and
+    whether it fills zeros past the data."""
+
+    bds: int
+    bd_pools: int
+    channels: int
+    dimensions: int
+    zero_padding: bool
+
+
 @dataclass
 class DeviceSpec:
     """Model-level device specification published to passes: the facts aie_devices.json gives for a platform
@@ -46,7 +59,6 @@ class DeviceSpec:
     platform: str
     part: str  # the device part the platform, or the part named, resolves to
     generation: str
-    aie_clock_mhz: float  # the AIE array clock the compiler builds the part at
     pl_clock_mhz: float
     columns: int
     rows: int
@@ -62,6 +74,7 @@ class DeviceSpec:
     max_mem_in_ports: int
     max_mem_out_ports: int
     vector_bytes: int
+    int8_macs_per_cycle: int  # a core's peak multiply-accumulates per cycle on 8-bit operands
     has_memtile: bool
     bank_count: int
     tile_mem_bytes: int
@@ -74,6 +87,8 @@ class DeviceSpec:
     # PLMemory selects.
     uram: Optional[RamPool]
     bram: Optional[RamPool]
+    tile_dma: DmaSpec
+    memtile_dma: Optional[DmaSpec]  # None without memory tiles
     # Memtile DMA-channel budget, distinct from the stream-port caps above. A memtile has
     # a fixed number of mm2s (read) and s2mm (write) DMA channels -- 6 each on AIE-ML --
     # and each shared-buffer reader consumes one mm2s channel, each writer one s2mm. The
@@ -127,6 +142,15 @@ class DeviceSpec:
         if any(fifos) and not all(fifos):
             raise KeyError(f'Device {platform!r} gives one cascade FIFO depth without the other.')
 
+        def dma(entry: Dict[str, Any]) -> DmaSpec:
+            return DmaSpec(
+                bds=int(require(entry, 'Bds')),
+                bd_pools=int(require(entry, 'BdPools')),
+                channels=int(require(entry, 'Channels')),
+                dimensions=int(require(entry, 'Dimensions')),
+                zero_padding=bool(require(entry, 'ZeroPadding')),
+            )
+
         def pool(key: str) -> Optional[RamPool]:
             if key not in cfg:
                 return None
@@ -137,7 +161,6 @@ class DeviceSpec:
             platform=platform,
             part=str(require(cfg, 'Part')),
             generation=generation,
-            aie_clock_mhz=float(require(cfg, 'AIEClockFreqMHz')),
             pl_clock_mhz=float(require(cfg, 'PLClockFreqMHz')),
             columns=int(require(cfg, 'Columns')),
             rows=int(require(cfg, 'Rows')),
@@ -161,6 +184,7 @@ class DeviceSpec:
             max_mem_in_ports=int(require(cfg, 'MaxMemTileInPorts')),
             max_mem_out_ports=int(require(cfg, 'MaxMemTileOutPorts')),
             vector_bytes=int(require(cfg, 'VectorBytes')),
+            int8_macs_per_cycle=int(require(cfg, 'Int8MacsPerCycle')),
             has_memtile=bool(require(cfg, 'HasMemTile')),
             bank_count=int(require(cfg, 'BankCount')),
             tile_mem_bytes=int(require(cfg, 'TileMemBytes')),
@@ -171,6 +195,8 @@ class DeviceSpec:
             aie_compiler_target=compiler_target,
             uram=pool('UltraRAM'),
             bram=pool('BlockRAM'),
+            tile_dma=dma(require(require(cfg, 'Dma'), 'Tile')),
+            memtile_dma=dma(cfg['Dma']['MemTile']) if 'MemTile' in cfg['Dma'] else None,
         )
 
 

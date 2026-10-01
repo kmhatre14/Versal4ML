@@ -6,12 +6,13 @@ import numpy as np
 
 from ....aie_types import FloatIntent
 from ....errors import ConfigRefused
-from ....ir.graph import ExecutionInstance, OpNode, has_input_role, input_tensor_for_role
+from ....ir.graph import ExecutionInstance, OpNode, has_input_role, input_tensor_for_role, shard_major_order
 from ....passes.utils import sanitize_identifier
 from ...base import BufferLocation, OpImplFootprint, OpImplVariant, row_flow
 from ...common_types import PORT_KIND_STREAM, PortBinding, PortMap
 from ...registry import register_variant
 from ...utils import ParallelismConfig, inherited_microtile, parse_directives
+from ...utils.io import view_shape
 from ...utils.precision import (
     aie_rounding_token,
     element_bytes,
@@ -22,6 +23,7 @@ from ...utils.precision import (
 )
 from .common import (
     bitwidths_supported,
+    check_register_transpose,
     describe_inner_lhs_staging,
     describe_inner_output_staging,
     describe_outer_lhs_staging,
@@ -44,6 +46,7 @@ class _BaseDenseMatmulVariant(OpImplVariant):
 
     contract: ClassVar[str]
     supported_directives: ClassVar[frozenset] = frozenset({'parallelism', 'microtiling'})
+    row_blocks: ClassVar[int] = 2  # row microtiles the kernel computes per step
 
     def work(self, node, config) -> int:
         lhs = config.io_views[input_tensor_for_role(node, 'lhs').name].tile
@@ -63,7 +66,9 @@ class _BaseDenseMatmulVariant(OpImplVariant):
             tile_inner_lhs_raw=lhs_view.tile_raw_inner,
             tile_inner_rhs_raw=output_view.tile_raw_inner,
         )
-        params['stream_io'] = self.port_kind == PORT_KIND_STREAM
+        params['stream_in'] = self.input_port_kind == PORT_KIND_STREAM
+        params['stream_out'] = self.output_port_kind == PORT_KIND_STREAM
+        params['row_blocks'] = self.row_blocks
         return params
 
     def kernel_outer_extent(self, lhs_view):
@@ -96,7 +101,7 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
         producer_contract = input_contracts.get(lhs_tensor.name)
         # A hand-off with no memory tile to re-shard it (AIE1, or any stream port) takes the
         # producer's port count as its cas_length and, for buffers, inherits its microtile.
-        direct_only = not device.has_memtile or self.port_kind == PORT_KIND_STREAM
+        direct_only = not device.has_memtile or self.input_port_kind == PORT_KIND_STREAM
         if direct_only and self.contract == 'inner' and producer_contract is not None:
             if producer_contract.contract != 'inner':
                 raise ConfigRefused(
@@ -113,12 +118,17 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
             parallel_cfg['cas_length'] = required_cas_length
             required_microtile = inherited_microtile(node, input_contracts)
 
+        # A kernel of one row block pays for every row of its microtile, so it takes the fewest rows the part
+        # offers -- unless its producer writes a microtile the part also offers, which keeps the hand-off direct.
+        one_block = self.row_blocks == 1
         microtiling = _resolve_tile_cfg(
             node,
             device,
             precision['lhs'],
             precision['rhs'],
             required_lhs_microtile=required_microtile,
+            preferred_lhs_microtile=inherited_microtile(node, input_contracts) if one_block else None,
+            fewest_rows=one_block,
         )
         tiling = _resolve_parallelism(
             node,
@@ -127,8 +137,18 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
             precision,
             self.contract,
             parallel_cfg=parallel_cfg,
+            row_blocks=self.row_blocks,
         )
-        io_views = _build_matmul_io_views(node, microtiling, tiling)
+        io_views = _build_matmul_io_views(node, microtiling, tiling, self.row_blocks)
+        check_register_transpose(node, io_views, device)
+        # K stored shard by shard is still K: the kernel reduces over it whatever its order, so the weight rows
+        # follow it (see pack) and every tiling of it stays legal.
+        lhs_inner_shards = producer_contract.inner_shards if producer_contract is not None else None
+        if lhs_inner_shards is not None and io_views[lhs_tensor.name].is_transposed:
+            raise ConfigRefused(
+                f'{node.name}: a transposed view of {lhs_tensor.name!r} reduces over another axis than the one its '
+                'producer stores shard by shard.'
+            )
 
         rhs_tensor = input_tensor_for_role(node, 'rhs')
         is_float = isinstance(lhs_tensor.precision, FloatIntent)
@@ -161,7 +181,11 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
                 transpose_lhs=io_views[lhs_tensor.name].is_transposed,
                 use_bias=has_input_role(node, 'bias'),
             ),
+            lhs_inner_shards=lhs_inner_shards,
         )
+
+    def input_inner_shards(self, node, config, tensor_name):
+        return config.lhs_inner_shards if tensor_name == input_tensor_for_role(node, 'lhs').name else None
 
     def _quantize_weight_bias(self, inst: ExecutionInstance):
         """Quantize the weight matrix and bias vector; shared by every dense contract."""
@@ -199,6 +223,9 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
         W = np.asarray(W)
         if W.ndim < 2:
             raise ValueError(f'{inst.name}: weight matrix must have at least 2 dimensions, got {W.ndim}.')
+        shards = inst.config.lhs_inner_shards
+        if shards is not None:
+            W = np.take(W, shard_major_order(W.shape[-2], *shards), axis=-2)
         return W, b, int(W.shape[-2]), int(W.shape[-1])
 
     def footprint(self, _node, config) -> OpImplFootprint:
@@ -277,8 +304,8 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
         out_endpoints = tuple((f'kk[{chain * cas_length + cas_length - 1}].out[0]',) for chain in range(cas_num))
         lhs_tensor = input_tensor_for_role(node, 'lhs')
         return PortMap(
-            inputs={lhs_tensor.name: PortBinding('in1', len(lhs_endpoints), self.port_kind, lhs_endpoints)},
-            outputs={node.outputs[0].name: PortBinding('out1', cas_num, self.port_kind, out_endpoints)},
+            inputs={lhs_tensor.name: PortBinding('in1', len(lhs_endpoints), self.input_port_kind, lhs_endpoints)},
+            outputs={node.outputs[0].name: PortBinding('out1', cas_num, self.output_port_kind, out_endpoints)},
         )
 
 
@@ -292,11 +319,11 @@ class DenseOpImplVariant(_DenseVariantBase):
     def kernel_outer_extent(self, lhs_view):
         return lhs_view.compacted_full_outer
 
-    def describe_input_staging(self, _node, config, tensor_name, port, buf_dims=None, _producer=None):
-        return describe_inner_lhs_staging(config.io_views[tensor_name], port, buf_dims)
+    def describe_input_staging(self, _node, config, tensor_name, port, _producer=None):
+        return describe_inner_lhs_staging(config.io_views[tensor_name], port)
 
-    def describe_output_staging(self, _node, config, tensor_name, port, buf_dims=None):
-        return describe_inner_output_staging(config.io_views[tensor_name], port, buf_dims)
+    def describe_output_staging(self, _node, config, tensor_name, port):
+        return describe_inner_output_staging(config.io_views[tensor_name], port)
 
     def pack(self, inst: ExecutionInstance) -> Dict[str, Any]:
         # 'inner': cas_num slices the columns, so chain c owns weight/bias columns
@@ -333,6 +360,24 @@ class DenseOpImplVariant(_DenseVariantBase):
 
 
 @register_variant
+class DenseVectorOpImplVariant(DenseOpImplVariant):
+    """Dense whose LHS rows fit one row microtile -- a single sample -- computing one row block per step
+    (dense_vector.cpp): the second row block the 2x2 register block pads to is neither computed nor moved."""
+
+    variant_id = 'dense.b.r.vector.v1'
+    row_blocks = 1
+    plevel = 20
+
+    def matches(self, node: OpNode, device, directives) -> bool:
+        if not super().matches(node, device, directives):
+            return False
+        precision, _ = resolve_operand_precision(node, device)
+        block = _resolve_tile_cfg(node, device, precision['lhs'], precision['rhs'], fewest_rows=True)
+        rows = int(np.prod(view_shape(node, input_tensor_for_role(node, 'lhs'), 'inputs')[:-1]))
+        return rows <= block.microtile_m
+
+
+@register_variant
 class DenseRowWiseOpImplVariant(_DenseVariantBase):
     """Dense with the rows partitioned across cascade chains ('outer' contract)."""
 
@@ -343,11 +388,11 @@ class DenseRowWiseOpImplVariant(_DenseVariantBase):
     def kernel_outer_extent(self, lhs_view):
         return lhs_view.compacted_tile_outer
 
-    def describe_input_staging(self, _node, config, tensor_name, port, buf_dims=None, _producer=None):
-        return describe_outer_lhs_staging(config.io_views[tensor_name], config.parallelism, port, buf_dims)
+    def describe_input_staging(self, _node, config, tensor_name, port, _producer=None):
+        return describe_outer_lhs_staging(config.io_views[tensor_name], config.parallelism, port)
 
-    def describe_output_staging(self, _node, config, tensor_name, port, buf_dims=None):
-        return describe_outer_output_staging(config.io_views[tensor_name], port, buf_dims)
+    def describe_output_staging(self, _node, config, tensor_name, port):
+        return describe_outer_output_staging(config.io_views[tensor_name], port)
 
     def pack(self, inst: ExecutionInstance) -> Dict[str, Any]:
         # The packers slice columns as chain*N_slice; here N_slice is the whole N, so pack a
@@ -385,47 +430,62 @@ class DenseRowWiseOpImplVariant(_DenseVariantBase):
         return {'packed_weights': packed_W, 'packed_bias': packed_B}
 
 
-class _StreamDenseMixin:
-    """Stream-port flavour of a dense variant."""
-
-    port_kind: ClassVar[str] = PORT_KIND_STREAM
-
-    def buffer_locations(self, _node, _config, _anchor_row):
-        return ()
-
-    def footprint(self, _node, config) -> OpImplFootprint:
-        return OpImplFootprint(width=int(config.parallelism.cas_length), height=int(config.parallelism.cas_num))
-
-    def describe_input_staging(self, _node, config, tensor_name, port, buf_dims=None, _producer=None):
-        return describe_stream_staging(
-            config.io_views[tensor_name], port, 'read', self.contract, config.parallelism.cas_length, buf_dims
+def _check_stream_rows(node, config: DenseConfig, axes) -> None:
+    """The stream kernels read the LHS untransposed and move a stream in 128-bit chunks, re-tiling a row band in
+    registers: a microtile row of each streamed operand must be whole chunks, or half a chunk zipped from an even
+    number of rows."""
+    if config.flags.transpose_lhs:
+        raise ValueError(f'{node.name}: the stream kernels read the LHS in row order; they cannot transpose it.')
+    m = int(config.microtiling.microtile_m)
+    for axis, extent, spec in axes:
+        row_bytes = int(extent) * element_bytes(spec)
+        if row_bytes == 8 and m % 2 == 0:
+            continue
+        if row_bytes >= 16 and row_bytes % 16 == 0:
+            continue
+        raise ValueError(
+            f'{node.name}: microtile {axis}={extent} of {element_bytes(spec)}-byte elements ({row_bytes} B '
+            f'per row, M={m}) cannot be staged from a stream; a row must be a multiple of 16 B, '
+            'or 8 B with an even M.'
         )
 
-    def describe_output_staging(self, _node, config, tensor_name, port, buf_dims=None):
-        return describe_stream_staging(config.io_views[tensor_name], port, 'write', self.contract, buf_dims=buf_dims)
+
+class _StreamInputDenseMixin:
+    """Dense whose LHS arrives on a core stream in row order, re-tiled in registers instead of by a DMA."""
+
+    input_port_kind: ClassVar[str] = PORT_KIND_STREAM
+
+    def buffer_locations(self, node, config, anchor_row):
+        return tuple(loc for loc in super().buffer_locations(node, config, anchor_row) if loc.port_group != 'in1')
+
+    def describe_input_staging(self, _node, config, tensor_name, port, _producer=None):
+        return describe_stream_staging(
+            config.io_views[tensor_name], port, 'read', self.contract, config.parallelism.cas_length
+        )
 
     def validate_config(self, node: OpNode, config: DenseConfig, device) -> None:
         super().validate_config(node, config, device)
-        if config.flags.transpose_lhs:
-            raise ValueError(f'{node.name}: a stream port carries the tensor in linear order; it cannot transpose it.')
-        # The kernel reads and writes the stream in 128-bit chunks and re-tiles a row band in
-        # registers: a microtile row must be one or more whole chunks, or half a chunk zipped
-        # from an even number of rows.
-        m = int(config.microtiling.microtile_m)
-        for axis, extent, spec in (
-            ('K', int(config.microtiling.microtile_k), config.precision['lhs']),
-            ('N', int(config.microtiling.microtile_n), config.precision['output']),
-        ):
-            row_bytes = extent * element_bytes(spec)
-            if row_bytes == 8 and m % 2 == 0:
-                continue
-            if row_bytes >= 16 and row_bytes % 16 == 0:
-                continue
-            raise ValueError(
-                f'{node.name}: microtile {axis}={extent} of {element_bytes(spec)}-byte elements ({row_bytes} B '
-                f'per row, M={m}) cannot be staged from a stream; a row must be a multiple of 16 B, '
-                'or 8 B with an even M.'
-            )
+        _check_stream_rows(node, config, [('K', config.microtiling.microtile_k, config.precision['lhs'])])
+
+
+class _StreamOutputDenseMixin:
+    """Dense whose output leaves on a core stream in row order, emitted band by band as it is computed."""
+
+    output_port_kind: ClassVar[str] = PORT_KIND_STREAM
+
+    def buffer_locations(self, node, config, anchor_row):
+        return tuple(loc for loc in super().buffer_locations(node, config, anchor_row) if loc.port_group != 'out1')
+
+    def describe_output_staging(self, _node, config, tensor_name, port):
+        return describe_stream_staging(config.io_views[tensor_name], port, 'write', self.contract)
+
+    def validate_config(self, node: OpNode, config: DenseConfig, device) -> None:
+        super().validate_config(node, config, device)
+        _check_stream_rows(node, config, [('N', config.microtiling.microtile_n, config.precision['output'])])
+
+
+class _StreamDenseMixin(_StreamInputDenseMixin, _StreamOutputDenseMixin):
+    """Stream-port flavour of a dense variant."""
 
 
 @register_variant
@@ -436,3 +496,23 @@ class DenseStreamOpImplVariant(_StreamDenseMixin, DenseOpImplVariant):
 @register_variant
 class DenseRowWiseStreamOpImplVariant(_StreamDenseMixin, DenseRowWiseOpImplVariant):
     variant_id = 'dense.b.r.row.stream.v1'
+
+
+@register_variant
+class DenseStreamInputOpImplVariant(_StreamInputDenseMixin, DenseOpImplVariant):
+    variant_id = 'dense.b.r.stream_in.v1'
+
+
+@register_variant
+class DenseRowWiseStreamInputOpImplVariant(_StreamInputDenseMixin, DenseRowWiseOpImplVariant):
+    variant_id = 'dense.b.r.row.stream_in.v1'
+
+
+@register_variant
+class DenseStreamOutputOpImplVariant(_StreamOutputDenseMixin, DenseOpImplVariant):
+    variant_id = 'dense.b.r.stream_out.v1'
+
+
+@register_variant
+class DenseRowWiseStreamOutputOpImplVariant(_StreamOutputDenseMixin, DenseRowWiseOpImplVariant):
+    variant_id = 'dense.b.r.row.stream_out.v1'

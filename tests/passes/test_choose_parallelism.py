@@ -67,12 +67,13 @@ def _splits(ctx) -> dict:
 def test_resource_splits_only_what_does_not_fit_and_keeps_every_edge_direct(tmp_path):
     ctx = lower(_wide_model(), tmp_path, part=AIE1_PART, aie_config={'Optimize': 'resource'})
     chosen = ctx.ir.optimizer
-    # The 3x3 takes two tiles and its neighbour matches the split: no hand-over needs a memory tile (AIE1 has none).
+    # The 3x3 cascades over two tiles and the 1x1 before it matches the split: every hand-over shares a buffer,
+    # where splitting the 3x3's output channels would copy the 1x1's output to both chains.
     assert (chosen['tiles'], chosen['memtile_legs']) == (5, 0) == (_placed_tiles(ctx), 0)
-    assert {name: p.cas_num * p.cas_length for name, p in _splits(ctx).items()} == {
-        'c0_aie': 1,
-        'c1_aie': 2,
-        'c2_aie': 2,
+    assert {name: (p.cas_num, p.cas_length) for name, p in _splits(ctx).items()} == {
+        'c0_aie': (2, 1),
+        'c1_aie': (1, 2),
+        'c2_aie': (1, 1),
     }
     # Where everything fits, one tile per layer.
     ctx = lower(_wide_model(), tmp_path / 'ml', part=PART, aie_config={'Optimize': 'resource'})
@@ -85,7 +86,7 @@ def test_performance_splits_the_busiest_layers_within_max_tiles(tmp_path, part):
     ctx = lower(_wide_model(), tmp_path, part=part, aie_config={'Optimize': 'performance', 'MaxTiles': 8})
     chosen = ctx.ir.optimizer
     busiest = max(inst.variant.work(inst.node, inst.config) for inst in base.ir.execution)
-    assert chosen['work_per_tile'] < busiest
+    assert max(inst.variant.work(inst.node, inst.config) for inst in ctx.ir.execution) < busiest
     assert chosen['tiles'] == _placed_tiles(ctx) <= 8 and chosen['memtile_legs'] == 0
     assert chosen['parallelism'] == {name: vars(p) for name, p in _splits(ctx).items()}
 
@@ -113,17 +114,16 @@ def test_layout_conversions_count_toward_max_tiles(tmp_path, part):
 def test_every_leg_is_decided_as_transport_decides_it(tmp_path):
     """Boundary and kernel legs through a memory tile are counted as the built plan routes them, and a split view
     steers its producer to ports whose slices it can read without a directive."""
-    for model in (_dense_model(), _normalization_chain_model()):
-        ctx = lower(model, tmp_path / model.graph.name, part=PART, batch=8, aie_config={'Optimize': 'resource'})
-        assert ctx.ir.optimizer['memtile_legs'] == len(memtiles(ctx)) > 0
-    ctx = lower(_split_model(), tmp_path / 'split', part=AIE1_PART, batch=8, aie_config={'Optimize': 'resource'})
+    ctx = lower(_normalization_chain_model(), tmp_path / 'norm', part=MLV2_PART)
+    assert ctx.ir.optimizer['memtile_legs'] == len(memtiles(ctx)) == 1  # the sum re-staged between two kernels
+    ctx = lower(_split_model(), tmp_path / 'split', part=AIE1_PART, aie_config={'Optimize': 'resource'})
     assert _splits(ctx)['root_aie'].contract == 'outer' and _splits(ctx)['root_aie'].cas_num == 2
 
 
 def test_a_rerun_searches_afresh_and_leaves_the_directives_as_given(tmp_path):
     model = from_onnx(
         _wide_model(),
-        {'Part': PART, 'AIEConfig': {'BatchSize': 1, 'Iterations': 1, 'Optimize': 'resource'}},
+        {'Part': PART, 'AIEConfig': {'Iterations': 1, 'Optimize': 'resource'}},
         output_dir=tmp_path,
         project_name='rerun',
     )
@@ -166,10 +166,10 @@ def test_a_search_that_builds_nothing_says_whether_it_hit_a_limit(tmp_path, monk
     monkeypatch.setattr(placement.PlaceKernels, 'transform', refuse)
     pinned = {'dense': {'parallelism': {'cas_num': 1, 'cas_length': 1, 'contract': 'inner'}}}
     with pytest.raises(ConfigRefused, match=r'none of the 1 designs within the tile budget can be built'):
-        lower(_dense_model(), tmp_path / 'one', pinned, part=PART, batch=8)
+        lower(_dense_model(), tmp_path / 'one', pinned, part=PART)
     monkeypatch.setattr(choose_parallelism, 'MAX_PLACEMENT_TRIALS', 2)
     with pytest.raises(RuntimeError, match=r'(?s)search limit.*A design may still exist'):
-        lower(_dense_model(), tmp_path / 'many', part=PART, batch=8)
+        lower(_dense_model(), tmp_path / 'many', part=PART)
 
 
 def test_an_error_that_is_not_a_refusal_stops_the_search(tmp_path, monkeypatch):
@@ -185,7 +185,7 @@ def test_dense_offers_splits_its_tiling_pads(tmp_path):
     """40 output features split three ways pad each chain to 16: a candidate a divisor rule would miss."""
     model = from_onnx(
         _dense_model(out_features=40),
-        {'Part': PART, 'AIEConfig': {'BatchSize': 8, 'Iterations': 1}},
+        {'Part': PART, 'AIEConfig': {'Iterations': 1}},
         output_dir=tmp_path,
         project_name='dense',
     )
@@ -212,7 +212,6 @@ def test_an_optimized_design_runs_on_the_aie(tmp_path, part):
         {'x_q': feeds},
         {},
         tmp_path,
-        batch=1,
         max_code_diff=0,
         part=part,
         iterations=2,

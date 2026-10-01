@@ -13,7 +13,7 @@ from helpers import PART
 
 def test_a_model_builds_its_own_project_over_another_in_the_same_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(aie_model.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=''))
-    config = {'Part': PART, 'AIEConfig': {'BatchSize': 8, 'Iterations': 1}}
+    config = {'Part': PART, 'AIEConfig': {'Iterations': 1}}
 
     first = from_onnx(_dense_model(out_features=8), config, output_dir=tmp_path, project_name='proj')
     first.build()
@@ -30,7 +30,7 @@ def test_a_model_builds_its_own_project_over_another_in_the_same_directory(tmp_p
 
 def test_a_configuration_changed_after_building_is_built_again(tmp_path, monkeypatch):
     monkeypatch.setattr(aie_model.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=''))
-    config = {'Part': PART, 'AIEConfig': {'BatchSize': 8, 'Iterations': 1, 'Optimize': 'resource'}}
+    config = {'Part': PART, 'AIEConfig': {'Iterations': 1, 'Optimize': 'resource'}}
     model = from_onnx(_dense_model(in_features=64, out_features=64), config, output_dir=tmp_path, project_name='proj')
     model.build()
 
@@ -42,3 +42,16 @@ def test_a_configuration_changed_after_building_is_built_again(tmp_path, monkeyp
 
     model.context.reset_ir()
     assert model.context.emitted is None
+
+
+@pytest.mark.parametrize('frac', [3, 0, -2])
+def test_fixed_point_scaling_holds_for_a_step_coarser_than_one(frac):
+    """A negative frac (bit-exact types of coarse constants) scales by 2**frac like any other, never by 1."""
+    from aie4ml.aie_types import AIEDataType, RoundingMode, SaturationMode
+    from aie4ml.op_impls.families.matmul.common import quantize_to_int
+    from aie4ml.simulation import _quantize_to_int
+
+    values = np.array([-8.0, 4.0, 12.0])
+    codes = np.ldexp(values, frac).astype(np.int64)
+    assert np.array_equal(quantize_to_int(values, frac, 8, True, RoundingMode.RND, SaturationMode.SAT), codes)
+    assert np.array_equal(_quantize_to_int(values, AIEDataType('int8', frac=frac)), codes)

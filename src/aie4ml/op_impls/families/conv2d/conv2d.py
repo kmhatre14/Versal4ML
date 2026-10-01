@@ -20,7 +20,7 @@ from ....passes.utils import sanitize_identifier
 from ...base import BufferLocation, LayoutConversion, OpImplFootprint, OpImplVariant, row_flow
 from ...common_types import PORT_KIND_BUFFER, PORT_KIND_STREAM, PortBinding, PortMap
 from ...registry import register_variant
-from ...utils import MicrotileShape, ParallelismConfig, TensorView, parse_directives
+from ...utils import MicrotileShape, ParallelismConfig, TensorView, parse_directives, shared_consumer_spatial_access
 from ...utils.math import align_up
 from ...utils.precision import (
     aie_rounding_token,
@@ -45,6 +45,7 @@ from .common import (
     describe_logical_staging,
     frame_view,
     fused_pool_of,
+    reads_neighbour_rows,
     spatial_access_of,
 )
 from .config import Conv2dConfig, Conv2dFlags, FrameRetileConfig
@@ -184,6 +185,7 @@ class Conv2dOpImplVariant(OpImplVariant):
         io_views = {
             lhs.name: frame_view(
                 lhs,
+                spatial,
                 column_block=block,
                 column_align=column_align,
                 channel_slices=parallelism.cas_length,
@@ -196,32 +198,20 @@ class Conv2dOpImplVariant(OpImplVariant):
                     f'{node.name}: a flattened conv needs output channels in whole {CHANNEL_BLOCK}-blocks, '
                     f'got {int(rhs.shape[-1])}.'
                 )
-            # The Dense LHS the consumer reads: 2*M rows, K in 2*microtile_k blocks.
-            flat_k = int(out.shape[-1])
-            padded = (align_up(int(out.shape[0]), 2 * m), align_up(flat_k, 2 * k))
+            # The Dense LHS the consumer reads: its one row in a block of M, K in 2*microtile_k blocks, one slice per
+            # chain.
+            chains = parallelism.cas_num
+            rows, shard = int(out.shape[0]), int(out.shape[-1]) // chains
+            slice_k = align_up(shard, 2 * k)
             io_views[out.name] = TensorView(
                 logical=tuple(int(x) for x in out.shape),
-                full=padded,
-                tile=padded,
-                tile_raw=tuple(int(x) for x in out.shape),
+                full=(align_up(rows, m), chains * slice_k),
+                tile=(align_up(rows, m), slice_k),
+                tile_raw=(rows, shard),
                 microtile=MicrotileShape(outer=m, inner=k),
             )
         else:
-            io_views[out.name] = frame_view(
-                out,
-                column_block=block,
-                column_align=column_align,
-                channel_slices=1 if outer else parallelism.cas_num,
-                row_slices=row_slices,
-            )
-            # Each row slice writes its own rows once: no zero border, and no rows another slice also holds.
-            view = io_views[out.name]
-            if outer and (any(view.origin) or int(view.tile[1]) * row_slices > int(view.full[1])):
-                raise ConfigRefused(
-                    f"{node.name}: an output split by rows (contract 'outer') cannot feed a consumer whose window "
-                    'reads a zero border or rows past its slice; partition the channels instead, or let the row '
-                    'slices end at a 1x1 conv or the graph output.'
-                )
+            io_views[out.name] = self._output_frame(node, parallelism, column_block=block, column_align=column_align)
 
         shift = resolve_accumulator_output_shift(lhs.precision, out.precision, rhs.precision)
         shift += resolve_output_scale_shift(node, is_float=False)
@@ -246,6 +236,28 @@ class Conv2dOpImplVariant(OpImplVariant):
             pool=pool,
         )
 
+    def _output_frame(
+        self, node, parallelism: ParallelismConfig, *, column_block: int, column_align: int
+    ) -> TensorView:
+        """The output frame, cut into the chains' shares."""
+        outer = parallelism.contract == 'outer'
+        view = frame_view(
+            node.outputs[0],
+            shared_consumer_spatial_access(node.outputs[0]),
+            column_block=column_block,
+            column_align=column_align,
+            channel_slices=1 if outer else parallelism.cas_num,
+            row_slices=parallelism.cas_num if outer else 1,
+        )
+        # Each row slice writes its own rows once: no zero border, and no rows another slice also holds.
+        if outer and (any(view.origin) or int(view.tile[1]) * int(parallelism.cas_num) > int(view.full[1])):
+            raise ConfigRefused(
+                f"{node.name}: an output split by rows (contract 'outer') cannot feed a consumer whose window "
+                'reads a zero border or rows past its slice; partition the channels instead, or let the row '
+                'slices end at a 1x1 conv or the graph output.'
+            )
+        return view
+
     def _resolve_parallelism(self, node, parallel_cfg, input_contracts, *, flatten: bool) -> ParallelismConfig:
         """Tiles over the channel-block axis, in the Dense contract vocabulary."""
         contract = str(parallel_cfg.get('contract', 'inner'))
@@ -255,17 +267,18 @@ class Conv2dOpImplVariant(OpImplVariant):
         spatial = spatial_access_of(node)
         in_blocks = align_up(int(lhs.shape[-1]), CHANNEL_BLOCK) // CHANNEL_BLOCK
         out_blocks = align_up(int(input_tensor_for_role(node, 'rhs').shape[-1]), CHANNEL_BLOCK) // CHANNEL_BLOCK
-        reads_neighbour_rows = spatial.window[0] > 1 or spatial.pads[0] or spatial.pads[2]
+        neighbour_rows = reads_neighbour_rows(spatial)
 
         cas_length = int(parallel_cfg.get('cas_length', 1))
         producer = input_contracts.get(lhs.name)
         if producer is not None and producer.contract == 'outer':
             # The rows arrive already split ('outer'); a window that reaches past its own row slice
             # would need rows another chain owns.
-            if reads_neighbour_rows:
+            if neighbour_rows:
                 raise ConfigRefused(
                     f"{node.name}: its input arrives split by rows (contract 'outer'), but its {spatial.kernel} "
-                    f'window with pads {spatial.pads} reads rows a neighbouring chain owns.'
+                    f'window with pads {spatial.pads} reads rows a neighbouring chain owns; split it into the same '
+                    "row bands (parallelism contract 'outer') to read them from its neighbours."
                 )
             if contract == 'inner' and 'contract' in parallel_cfg:
                 raise ConfigRefused(
@@ -293,7 +306,7 @@ class Conv2dOpImplVariant(OpImplVariant):
             # Row slices overlap by the window span, so a chain reads rows its neighbours also read.
             # Only the graph boundary can serve that: the host clips each port's window against
             # the tensor and zero-fills the rest, while a producing kernel writes each row once.
-            if lhs.producer is not None and reads_neighbour_rows:
+            if lhs.producer is not None and neighbour_rows:
                 raise ConfigRefused(
                     f"{node.name}: an input split by rows (contract 'outer') whose window reads neighbouring rows "
                     'must come from the graph boundary, because the row slices overlap and a kernel writes every '
@@ -312,11 +325,6 @@ class Conv2dOpImplVariant(OpImplVariant):
                     f'{CHANNEL_BLOCK}-channel blocks evenly.'
                 )
             return ParallelismConfig(cas_num=cas_num, cas_length=cas_length, contract=contract)
-        if flatten and cas_num != 1:
-            raise ConfigRefused(
-                f'{node.name}: a flattened output interleaves the channel blocks of every pixel, so it cannot '
-                f'be split across {cas_num} chains.'
-            )
         for name, value, blocks in (('cas_length', cas_length, in_blocks), ('cas_num', cas_num, out_blocks)):
             if value < 1 or blocks % value:
                 raise ConfigRefused(
@@ -342,7 +350,7 @@ class Conv2dOpImplVariant(OpImplVariant):
                 f'{node.name}: the kernel reads {read_span} columns of each of {stride_w} column '
                 f'class(es) but the padded frame holds {params["in_cols"]} columns.'
             )
-        if self.port_kind == PORT_KIND_BUFFER:
+        if self.input_port_kind == PORT_KIND_BUFFER:
             # Dense's bank schedule: one frame copy per bank (0 and 3) wherever the op contract puts it,
             # the weights in bank 2 of the kernel's tile, stack and bias in bank 1.
             bank = int(config.bank_mem_bytes)
@@ -401,7 +409,7 @@ class Conv2dOpImplVariant(OpImplVariant):
         lhs = input_tensor_for_role(node, 'lhs')
         widths = tuple(int(config.precision[role].width) for role in ('lhs', 'rhs', 'output'))
         return (
-            self.port_kind == PORT_KIND_BUFFER
+            self.input_port_kind == PORT_KIND_BUFFER
             and config.microtiling.microtile_m > 2
             and int(config.groups) == int(lhs.shape[-1]) == int(input_tensor_for_role(node, 'rhs').shape[-1])
             and widths == (8, 8, 8)
@@ -419,7 +427,7 @@ class Conv2dOpImplVariant(OpImplVariant):
         boundary carries the tensor in plain order, and a producing kernel writes whole register
         tiles, which span several groups. The stream variant refuses stride altogether.
         """
-        return self.port_kind == PORT_KIND_BUFFER and int(config.spatial.strides[1]) > 1
+        return self.input_port_kind == PORT_KIND_BUFFER and int(config.spatial.strides[1]) > 1
 
     @staticmethod
     def retiled_frame(node) -> str:
@@ -498,7 +506,7 @@ class Conv2dOpImplVariant(OpImplVariant):
         stream kernel walks the image in bands, keeping only a window of it."""
         lhs = input_tensor_for_role(node, 'lhs')
         out_rows = config.spatial.output_extent(int(lhs.shape[1]), int(lhs.shape[2]))[0]
-        if self.port_kind == PORT_KIND_BUFFER:
+        if self.input_port_kind == PORT_KIND_BUFFER:
             return out_rows // int(config.parallelism.cas_num) if config.parallelism.contract == 'outer' else out_rows
         band = min(STREAM_BAND_ROWS, out_rows)
         while out_rows % band:
@@ -527,7 +535,7 @@ class Conv2dOpImplVariant(OpImplVariant):
         wrote; the host delivers it with the padded window at the boundary, the stream wrapper keeps it in
         a frame it owns, and a retiler builds the whole frame."""
         producer = input_tensor_for_role(node, 'lhs').producer
-        return producer is not None and self.port_kind == PORT_KIND_BUFFER and not self.retiles_input(config)
+        return producer is not None and self.input_port_kind == PORT_KIND_BUFFER and not self.retiles_input(config)
 
     def kernel_params(self, node, config: Conv2dConfig):
         lhs = input_tensor_for_role(node, 'lhs')
@@ -541,7 +549,7 @@ class Conv2dOpImplVariant(OpImplVariant):
         in_blocks, out_blocks, out_h, out_w, out_w_computed = self._tile_extent(node, config)
         out_blocks_padded = _padded_blocks(out_blocks)
         band = self.band_rows(node, config)
-        streamed = self.port_kind == PORT_KIND_STREAM
+        streamed = self.input_port_kind == PORT_KIND_STREAM
         depthwise = self.uses_depthwise_core(node, config)
         # A band's window starts mid-image, so the image no longer sits at the frame's origin.
         whole_image = not outer
@@ -573,7 +581,7 @@ class Conv2dOpImplVariant(OpImplVariant):
             ),
             bias_count=out_blocks_padded * CHANNEL_BLOCK,
             depthwise_core=depthwise,
-            stream_io=self.port_kind == PORT_KIND_STREAM,
+            stream_io=self.input_port_kind == PORT_KIND_STREAM,
             # aie_api's int16 x int8 mmul of 8-channel blocks accumulates in 64 bits whatever it is asked for
             cascade_accumulator_tag='acc64' if int(config.precision['lhs'].width) == 16 else config.accumulator_tag,
         )
@@ -594,7 +602,7 @@ class Conv2dOpImplVariant(OpImplVariant):
             )
             return params
         if config.flags.emit_flattened:
-            params.update(out_rows=1, out_cols=1, out_origin_r=0, out_origin_c=0, flat_k_padded=int(out_view.full[-1]))
+            params.update(out_rows=1, out_cols=1, out_origin_r=0, out_origin_c=0, flat_k_padded=int(out_view.tile[-1]))
         else:
             params.update(
                 out_rows=int(out_view.tile[1]),
@@ -621,6 +629,14 @@ class Conv2dOpImplVariant(OpImplVariant):
     def output_port_count(self, _node, config):
         return int(config.parallelism.cas_num)
 
+    def output_inner_shards(self, node, config, _tensor_name):
+        """A chain flattens its own output channels pixel by pixel, so the flattened row holds each pixel's channels
+        dealt to the chains in turn, stored chain by chain."""
+        chains = int(config.parallelism.cas_num)
+        if not config.flags.emit_flattened or chains == 1:
+            return None
+        return chains, int(input_tensor_for_role(node, 'rhs').shape[-1]) // chains
+
     def _rows_per_chain(self, node, config) -> int:
         """Output rows one chain owns, or 0 when the chains split channels instead."""
         if config.parallelism.contract != 'outer':
@@ -633,8 +649,8 @@ class Conv2dOpImplVariant(OpImplVariant):
         """Frame rows between the windows of neighbouring row slices: each one's output rows, strided."""
         return self._rows_per_chain(node, config) * int(config.spatial.strides[0])
 
-    def describe_input_staging(self, node, config, tensor_name, port, _buf_dims=None, _producer=None):
-        if self.port_kind == PORT_KIND_STREAM:
+    def describe_input_staging(self, node, config, tensor_name, port, _producer=None):
+        if self.input_port_kind == PORT_KIND_STREAM:
             return describe_logical_staging(config.io_views[tensor_name], 'read')
         # 'inner': the port is a channel slice every chain reads. 'outer': the port belongs to one
         # (row slice, channel slice) tile, so it selects both. A retiled frame is the same frame, its
@@ -649,14 +665,15 @@ class Conv2dOpImplVariant(OpImplVariant):
             row_slice=row_slice,
             row_step=self._input_row_step(node, config),
             column_phases=int(config.spatial.strides[1]) if self.retiles_input(config) else 1,
+            fills_border=self.fills_border(node, config),
         )
 
-    def describe_output_staging(self, node, config, tensor_name, port, buf_dims=None):
+    def describe_output_staging(self, node, config, tensor_name, port):
         view = config.io_views[tensor_name]
-        if self.port_kind == PORT_KIND_STREAM:
+        if self.output_port_kind == PORT_KIND_STREAM:
             return describe_logical_staging(view, 'write')
         if config.flags.emit_flattened:
-            return describe_inner_output_staging(view, port, buf_dims)
+            return describe_inner_output_staging(view, port)
         outer = config.parallelism.contract == 'outer'
         # 'outer': each chain writes its share of the output rows -- the pooled ones, under a fused pool.
         return describe_frame_staging(
@@ -684,8 +701,8 @@ class Conv2dOpImplVariant(OpImplVariant):
             )
         out_endpoints = tuple((f'kk[{chain * cas_length + cas_length - 1}].out[0]',) for chain in range(cas_num))
         return PortMap(
-            inputs={in_tensor: PortBinding('in1', len(lhs_endpoints), self.port_kind, lhs_endpoints)},
-            outputs={node.outputs[0].name: PortBinding('out1', cas_num, self.port_kind, out_endpoints)},
+            inputs={in_tensor: PortBinding('in1', len(lhs_endpoints), self.input_port_kind, lhs_endpoints)},
+            outputs={node.outputs[0].name: PortBinding('out1', cas_num, self.output_port_kind, out_endpoints)},
         )
 
     def pack(self, inst: ExecutionInstance) -> Dict[str, Any]:
@@ -810,7 +827,7 @@ class Conv2dStreamOpImplVariant(Conv2dOpImplVariant):
     """
 
     variant_id = 'conv2d.s.r.v1'
-    port_kind = PORT_KIND_STREAM
+    input_port_kind = output_port_kind = PORT_KIND_STREAM
 
     def resolve(self, node: OpNode, device, directives, input_contracts) -> Conv2dConfig:
         config = super().resolve(node, device, directives, input_contracts)

@@ -636,7 +636,6 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
         raise RuntimeError('build_system_io requires a materialized physical plan; run the pipeline first.')
 
     layout = build_io_layout(ctx)
-    batch = int(ctx.aie_config['BatchSize'])
     pl_data_mover_mode = str(ctx.aie_config.get('PLDataMoverMode', 'benchmark')).lower()
     # Multiple graph input OR output tensors are supported only by memory_stream (each gets its own
     # mm2s / s2mm mover); benchmark/external assume a single tensor on each side.
@@ -656,6 +655,9 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
     # Partition the PLIO ports into the MODEL boundary and the PL-kernel cuts. With no cuts
     # this is the identity (every port is the model's) and enforces single-in/single-out.
     boundary = resolve_pl_offload(ctx, layout)
+    # The batch is the MODEL input's leading axis (not the first graph input's: with a PL offload
+    # that can be a cut-in tensor coming back from the PL).
+    batch = int(ctx.ir.logical.tensors[boundary.model_input_tensor].shape[0])
     model_inputs = {boundary.model_input_tensor: layout.inputs[boundary.model_input_tensor]}
     model_outputs = {boundary.model_output_tensor: layout.outputs[boundary.model_output_tensor]}
 

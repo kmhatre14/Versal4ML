@@ -8,7 +8,8 @@ struct {{L.struct_name}} {
   static constexpr int IN_FEAT = {{L.n_in}}; static constexpr int OUT_FEAT = {{L.n_out}};
   static constexpr int CAS_LENGTH = {{P.parallelism.cas_length}}; static constexpr int CAS_NUM = {{P.parallelism.cas_num}};
   static constexpr bool PARALLELISM_CONTRACT_OUTER = {{ 'true' if P.parallelism.contract == 'outer' else 'false' }};
-  static constexpr bool STREAM_IO = {{ 'true' if P.stream_io else 'false' }};
+  static constexpr bool STREAM_IN = {{ 'true' if P.stream_in else 'false' }};
+  static constexpr bool STREAM_OUT = {{ 'true' if P.stream_out else 'false' }};
   static constexpr bool USE_BIAS = {{ 'true' if P.flags.use_bias else 'false' }};
   static constexpr bool USE_RELU = {{ 'true' if P.flags.use_relu else 'false' }};
   static constexpr bool TRANSPOSE_INPUT = {{ 'true' if P.flags.transpose_lhs else 'false' }};
@@ -18,6 +19,8 @@ struct {{L.struct_name}} {
 {{ buffer_locations('IN1_BUFFER_LOCATIONS', P.buffer_locations | selectattr('port_group', 'equalto', 'in1') | list) }}
 {{ buffer_locations('OUT1_BUFFER_LOCATIONS', P.buffer_locations | selectattr('port_group', 'equalto', 'out1') | list) }}
   static constexpr int M = {{P.microtiling.microtile_m}}, K = {{P.microtiling.microtile_k}}, N = {{P.microtiling.microtile_n}};
+  // Row microtiles per kernel step: 2 (dense_bias_relu.cpp) or 1 (dense_vector.cpp, a single sample).
+  static constexpr int ROW_BLOCKS = {{P.row_blocks}};
   static constexpr int col_placement = {{L.placement.col}};
   static constexpr int row_placement = {{L.placement.row}};
   static constexpr int padded_independent_extent = {{P.full_outer}};

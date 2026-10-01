@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from aie4ml.errors import ConfigRefused
+from aie4ml.ir.graph import shard_major_order
+from aie4ml.op_impls.utils.tensor_view import staging_tile_shape
 from helpers import (
     PART,
     TensorProto,
@@ -76,14 +78,17 @@ def _conv(nodes, inits, x, out, name, cin, cout, k, *, pad, groups=1, relu, seed
     qdq(nodes, pre_q, out, f'{name}o')
 
 
-def _head(nodes, inits, src, rows, seed):
+def _head(nodes, inits, src, rows, seed, *, name='fc', out='y'):
     """Flatten the ONNX NCHW view and classify it, so the Gemm rows follow the canonical order."""
-    nodes.append(helper.make_node('Flatten', [src], ['flat'], axis=1, name='flat'))
+    nodes.append(helper.make_node('Flatten', [src], [f'{name}_flat'], axis=1, name=f'{name}_flat'))
     w = np.random.default_rng(seed).integers(-4, 4, size=(rows, CLASSES), dtype=np.int8)
-    inits += [numpy_helper.from_array(w, 'fc_w_q'), *_qparams('fc_w', frac=FRAC), *_qparams('fco', frac=FRAC)]
-    nodes.append(helper.make_node('DequantizeLinear', ['fc_w_q', 'fc_w_scale', 'fc_w_zp'], ['fc_w']))
-    nodes.append(helper.make_node('Gemm', ['flat', 'fc_w'], ['fc_mm'], name='fc'))
-    qdq(nodes, 'fc_mm', 'y', 'fco')
+    inits += [numpy_helper.from_array(w, f'{name}_w_q'), *_qparams(f'{name}_w', frac=FRAC)]
+    inits += _qparams(f'{name}o', frac=FRAC)
+    nodes.append(
+        helper.make_node('DequantizeLinear', [f'{name}_w_q', f'{name}_w_scale', f'{name}_w_zp'], [f'{name}_w'])
+    )
+    nodes.append(helper.make_node('Gemm', [f'{name}_flat', f'{name}_w'], [f'{name}_mm'], name=name))
+    qdq(nodes, f'{name}_mm', out, f'{name}o')
 
 
 def _start(nodes, inits):
@@ -221,16 +226,16 @@ ROW_SPLIT = {'b': {'parallelism': {'contract': 'outer', 'cas_num': 2}}}
 STREAM_DIRECTIVES = {'b': {'ports': 'stream'}}
 
 
-def _padded_pair_model(size=H, pad=1):
-    """conv(3x3, same) -> conv(3x3, `pad`) -> NHWC output: the first conv stores into the second's frame, bordered
-    when the second is same-padded."""
+def _padded_pair_model(size=H, pad=1, k=3, stride=1):
+    """conv(3x3, same) -> conv(`k`x`k`, `pad`, `stride`) -> NHWC output: the first conv stores into the second's
+    frame, bordered when the second is padded."""
     nodes: list = []
     inits: list = []
     _start(nodes, inits)
     _conv(nodes, inits, 'x_nchw', 'a', 'b', CIN, C1, 3, pad=1, relu=True, seed=41)
-    _conv(nodes, inits, 'a', 'c', 'd', C1, 8, 3, pad=pad, relu=True, seed=42)
+    _conv(nodes, inits, 'a', 'c', 'd', C1, 8, k, pad=pad, relu=True, seed=42, stride=stride)
     nodes.append(helper.make_node('Transpose', ['c'], ['y'], perm=[0, 2, 3, 1], name='to_nhwc'))
-    out = size - 2 + 2 * pad
+    out = (size + 2 * pad - k) // stride + 1
     return make_model(
         'conv_padded_pair',
         nodes=nodes,
@@ -257,7 +262,7 @@ def test_conv_chain_lowers_to_blocked_frames(conv_model, tmp_path):
 
     c1, c2, c3, fc = (execution.get(f'{n}_aie') for n in ('c1', 'c2', 'c3', 'fc'))
     assert {inst.variant.variant_id for inst in (c1, c2, c3)} == {'conv2d.b.r.v1'}
-    assert fc.variant.variant_id == 'dense.b.r.v1'
+    assert fc.variant.variant_id == 'dense.b.r.vector.v1'
     assert 'fused_activation' in c1.node.traits and 'bias' in c1.node.roles.values()
     assert c3.node.traits['output_view'].data == {'kind': 'flatten_2d'} and c3.config.flags.emit_flattened
     assert (c2.config.spatial.kernel, c2.config.spatial.pads, c2.config.groups) == ((3, 3), (1, 1, 1, 1), C2)
@@ -366,23 +371,109 @@ def test_conv_partitions_channel_blocks_across_tiles(conv_model, tmp_path):
     assert {('c1_aie.out1[2]', 'c2_aie.in1[2]'), ('c1_aie.out1[0]', 'c2_aie.in1[0]')} <= edges
 
 
+def _sharded_heads_model():
+    """Two heads whose conv chains each flatten their own output channels: `ca` (4 blocks, 2 per chain, with a fused
+    2x2 max pool) into `fa`, and `cb` (2 blocks, 1 per chain) into `fb`."""
+    nodes: list = []
+    inits: list = []
+    _start(nodes, inits)
+    _conv(nodes, inits, 'x_nchw', 'a', 'ca', CIN, 32, 3, pad=1, relu=True, seed=31)
+    inits += _qparams('pao', frac=FRAC)
+    nodes.append(helper.make_node('MaxPool', ['a'], ['pa_pool'], name='pa', kernel_shape=[2, 2], strides=[2, 2]))
+    qdq(nodes, 'pa_pool', 'pa', 'pao')
+    _head(nodes, inits, 'pa', H // 2 * W // 2 * 32, seed=32, name='fa', out='ya')
+    _conv(nodes, inits, 'x_nchw', 'b', 'cb', CIN, 16, 3, pad=1, relu=True, seed=33)
+    _head(nodes, inits, 'b', H * W * 16, seed=34, name='fb', out='yb')
+    return make_model(
+        'conv_sharded_heads',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [1, H, W, CIN])],
+        outputs=[('ya', TensorProto.FLOAT, [1, CLASSES]), ('yb', TensorProto.FLOAT, [1, CLASSES])],
+        initializers=inits,
+    )
+
+
+# One cascade stage per chain for `fa`, which takes each chain's slice directly; four for `fb`, which cuts the same
+# row differently, so a memory tile re-slices it.
+SHARDED = {
+    'ca': {'parallelism': {'cas_num': 2}},
+    'fa': {'parallelism': {'cas_num': 1, 'cas_length': 2}},
+    'cb': {'parallelism': {'cas_num': 2}},
+    'fb': {'parallelism': {'cas_num': 1, 'cas_length': 4}},
+}
+
+
+def test_channel_chains_of_a_flattened_conv_feed_the_dense_reduction(tmp_path):
+    """Each chain flattens its own output channels, so the row is stored chain by chain and the Dense adopts that
+    order into its weight rows: a cascade stage per chain takes its slice directly, and any other cut of the row
+    goes through a memory tile."""
+    assert shard_major_order(8, 2, 2).tolist() == [0, 1, 4, 5, 2, 3, 6, 7]
+    ctx = lower(_sharded_heads_model(), tmp_path, SHARDED)
+    execution = ctx.ir.execution
+    assert execution.tensor_contracts['fa_flat'].inner_shards == (2, 16)
+    assert execution.tensor_contracts['fb_flat'].inner_shards == (2, 8)
+    assert [execution.get(name).config.lhs_inner_shards for name in ('fa_aie', 'fb_aie')] == [(2, 16), (2, 8)]
+    assert {('ca_aie', 'fa_aie')} <= direct_edges(ctx) and ('cb_aie', 'fb_aie') not in direct_edges(ctx)
+    assert [(b['name'], len(b['writers']), len(b['readers'])) for b in ctx.ir.physical.plan['buffers']] == [
+        ('buffer_fb_flat', 2, 4)
+    ]
+
+
+def test_a_row_stored_chain_by_chain_is_no_graph_output(tmp_path):
+    nodes: list = []
+    inits: list = []
+    _start(nodes, inits)
+    _conv(nodes, inits, 'x_nchw', 'a', 'c', CIN, 16, 3, pad=1, relu=True, seed=1)
+    nodes.append(helper.make_node('Flatten', ['a'], ['y'], axis=1, name='flat'))
+    model = make_model(
+        'conv_flat_out',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [1, H, W, CIN])],
+        outputs=[('y', TensorProto.FLOAT, [1, H * W * 16])],
+        initializers=inits,
+    )
+    with pytest.raises(ConfigRefused, match='stores its inner axis shard by shard, but a graph output leaves'):
+        lower(model, tmp_path, {'c': {'parallelism': {'cas_num': 2}}})
+
+
 def test_conv_rejects_partitions_it_cannot_cut(conv_model, tmp_path):
     with pytest.raises(ConfigRefused, match='cas_num=5 does not split'):
         lower(conv_model, tmp_path, {'c1': {'parallelism': {'cas_num': 5}}}, part=AIE1_PART)
-    # c1 feeds a 3x3 conv, so its output frame carries a border no row slice can own.
-    with pytest.raises(ConfigRefused, match='output split by rows'):
-        lower(conv_model, tmp_path, {'c1': {'parallelism': {'contract': 'outer', 'cas_num': 2}}}, part=AIE1_PART)
+    # c1's row bands feed a 3x3 depthwise conv, which reads its neighbours' rows only split into the same bands.
+    with pytest.raises(ConfigRefused, match='split it into the same row bands'):
+        split = {'c1': {'parallelism': {'contract': 'outer', 'cas_num': 2}}, 'c2': {'parallelism': {'cas_num': 1}}}
+        lower(conv_model, tmp_path, split, part=AIE1_PART)
 
 
-def test_frame_refuses_consumers_that_read_different_windows(tmp_path):
-    """One padded frame serves one window: a fanout whose branches pad differently needs a
-    per-consumer view, which transport does not materialize, so it is refused up front."""
+def test_conv_refuses_a_split_taller_than_the_array(tmp_path):
+    """Eight channel chains stack on eight rows, and the AIE-MLv2 part has four: refused when resolved, so a design
+    search moves on instead of failing in placement."""
+    nodes: list = []
+    inits: list = []
+    _start(nodes, inits)
+    _conv(nodes, inits, 'x_nchw', 'a', 'c', CIN, 64, 1, pad=0, relu=True, seed=5)
+    nodes.append(helper.make_node('Transpose', ['a'], ['y'], perm=[0, 2, 3, 1], name='to_nhwc'))
+    model = make_model(
+        'conv_tall',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [1, H, W, CIN])],
+        outputs=[('y', TensorProto.FLOAT, [1, H, W, 64])],
+        initializers=inits,
+    )
+    with pytest.raises(ConfigRefused, match=r'spans 1x8 tiles .* beyond the 35x4 tiles'):
+        lower(model, tmp_path, {'c': {'parallelism': {'cas_num': 8}}}, part=MLV2_PART)
+
+
+def _conv_fanout_model():
+    """A tensor read by a padded 3x3 and a 1x1 conv, whose branches meet in an Add, then a 1x1 conv and a Dense: its
+    readers want different windows, so its producer writes the image, and the transport frames it for the padded
+    reader and lays the Add's operands and output out between frame and plain order."""
     nodes: list = []
     inits: list = []
     _start(nodes, inits)
     _conv(nodes, inits, 'x_nchw', 'a', 'c', CIN, C3, 3, pad=1, relu=True, seed=7)
-    _conv(nodes, inits, 'a', 'b1', 'w3', C3, C3, 3, pad=1, relu=True, seed=8)  # needs a 1-pixel border
-    _conv(nodes, inits, 'a', 'b2', 'w1', C3, C3, 1, pad=0, relu=True, seed=9)  # needs none
+    _conv(nodes, inits, 'a', 'b1', 'w3', C3, C3, 3, pad=1, relu=True, seed=8)  # reads a 1-pixel border
+    _conv(nodes, inits, 'a', 'b2', 'w1', C3, C3, 1, pad=0, relu=True, seed=9)  # reads none
     _conv(nodes, inits, 'b1', 'b3', 'p1', C3, C3, 1, pad=0, relu=False, seed=10)
     _conv(nodes, inits, 'b2', 'b4', 'p2', C3, C3, 1, pad=0, relu=False, seed=11)
     nodes.append(helper.make_node('Add', ['b3', 'b4'], ['sum'], name='sum'))
@@ -390,8 +481,67 @@ def test_frame_refuses_consumers_that_read_different_windows(tmp_path):
     qdq(nodes, 'sum', 'a2', 'sumo')
     _conv(nodes, inits, 'a2', 'a3', 'p3', C3, C3, 1, pad=0, relu=False, seed=12)
     _head(nodes, inits, 'a3', H * W * C3, seed=13)
-    with pytest.raises(NotImplementedError, match='read different windows'):
-        lower(_model('conv_fanout', nodes, inits), tmp_path, part=AIE1_PART)
+    return _model('conv_fanout', nodes, inits)
+
+
+def test_frame_readers_with_other_windows_read_through_a_memory_tile(tmp_path):
+    """The 1x1 conv reads the image its producer writes directly; the padded 3x3, which reads another window, takes
+    its frame through a memory tile. The Add takes its operands' frame as its own layout: one arrives in shared
+    memory, the other by DMA, and the sum goes on to the next conv in shared memory."""
+    ctx = lower(_conv_fanout_model(), tmp_path, part=PART)
+    plan = ctx.ir.physical.plan
+    edges = {(e['source'].split('.')[0], e['target']): e.get('realization') for e in plan['direct_edges']}
+    assert {target.split('.')[0] for source, target in edges if source == 'c_aie'} == {'w1_aie'}
+    assert [buffer['tensor'] for buffer in plan['buffers']] == ['c_relu']
+    assert edges[('p1_aie', 'sum_aie.in1[0]')] == 'shared_memory'
+    assert edges[('p2_aie', 'sum_aie.in2[0]')] == 'dma'
+    assert edges[('sum_aie', 'p3_aie.in1[0]')] == 'shared_memory'
+
+
+def _downsampling_block_model():
+    """A ResNet downsampling block: the stem's output is read by a padded stride-2 3x3 and a stride-2 1x1 conv, each
+    behind a retiler that takes it through a memory tile; the branches meet in an Add and its Relu, then a 1x1 conv and
+    a Dense."""
+    nodes: list = []
+    inits: list = []
+    _start(nodes, inits)
+    _conv(nodes, inits, 'x_nchw', 's', 'stem', CIN, C3, 3, pad=1, relu=True, seed=40)
+    _conv(nodes, inits, 's', 'a', 'down', C3, C3, 3, pad=1, stride=2, relu=True, seed=41)
+    _conv(nodes, inits, 'a', 'b', 'mid', C3, C3, 3, pad=1, relu=False, seed=42)
+    _conv(nodes, inits, 's', 'k', 'skip', C3, C3, 1, pad=0, stride=2, relu=False, seed=43)
+    nodes.append(helper.make_node('Add', ['b', 'k'], ['sum'], name='sum'))
+    nodes.append(helper.make_node('Relu', ['sum'], ['sum_relu'], name='sum_relu'))
+    inits += _qparams('sumo', frac=FRAC)
+    qdq(nodes, 'sum_relu', 'r', 'sumo')
+    _conv(nodes, inits, 'r', 'p', 'proj', C3, C3, 1, pad=0, relu=False, seed=44)
+    _head(nodes, inits, 'p', H // 2 * W // 2 * C3, seed=45)
+    return _model('conv_downsampling', nodes, inits)
+
+
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize('part', [PART, MLV2_PART], ids=['aie-ml', 'aie-mlv2'])
+def test_tensor_readers_with_other_windows_match_onnx(tmp_path, part):
+    """Four iterations of distinct inputs through aiesim, exact: memory tiles lay one tensor out for two retilers, and
+    the Add, with its Relu fused, takes the conv frames directly and hands its sum on to the next conv."""
+    feeds = np.random.default_rng(17).integers(-40, 40, size=(4, 1, H, W, CIN), dtype=np.int8)
+    assert_aie_matches_onnx(
+        _downsampling_block_model(),
+        {'x_q': feeds},
+        {},
+        tmp_path,
+        frac=FRAC,
+        max_code_diff=0,
+        part=part,
+        iterations=4,
+        per_iteration=True,
+    )
+
+
+def test_frame_readers_with_other_windows_need_a_memory_tile(tmp_path):
+    """AIE1 has no memory tile to lay a frame out for another reader, so it refuses the tensor's other readers."""
+    whole = {conv: {'parallelism': {'cas_num': 1, 'cas_length': 1}} for conv in ('c', 'w3', 'w1', 'p1', 'p2', 'p3')}
+    with pytest.raises(ConfigRefused, match='relay/relayout is not implemented'):
+        lower(_conv_fanout_model(), tmp_path, whole, part=AIE1_PART)
 
 
 def test_frame_rows_hold_whole_register_tiles(tmp_path):
@@ -415,7 +565,7 @@ def test_outer_splits_rows_into_overlapping_slices(tmp_path):
     ports = [conv.variant.describe_input_staging(conv.node, conv.config, conv.node.inputs[0].name, p) for p in (0, 1)]
     assert [d['offset'][2] for d in ports] == [0, 4]  # the second slice starts 4 frame rows in
     assert [d['logical_origin'][2] for d in ports] == [-1, 3]  # slice 0 opens on the top border
-    assert all(d['tiling_dimension'][2] == H // 2 + 2 for d in ports)
+    assert all(staging_tile_shape(d)[2] == H // 2 + 2 for d in ports)
 
     params = conv.variant.build_template_params(conv.node, conv.config, {'row': 0, 'col': 0})
     assert (params['out_h'], params['in_rows']) == (H // 2, H // 2 + 2)
@@ -426,7 +576,7 @@ def test_outer_splits_rows_into_overlapping_slices(tmp_path):
         conv.variant.describe_output_staging(conv.node, conv.config, conv.node.outputs[0].name, p) for p in (0, 1)
     ]
     assert [d['logical_origin'][2] for d in out_ports] == [0, H // 2]
-    assert all(d['tiling_dimension'][2] == H // 2 for d in out_ports)
+    assert all(staging_tile_shape(d)[2] == H // 2 for d in out_ports)
 
     plan = ctx.ir.physical.plan
     edges = {(e['source'], e['target']) for e in plan['direct_edges']}
@@ -434,12 +584,120 @@ def test_outer_splits_rows_into_overlapping_slices(tmp_path):
     assert {('b_aie.out1[0]', 'ofm[0]'), ('b_aie.out1[1]', 'ofm[1]')} <= edges
 
 
-@pytest.mark.parametrize('pad', [1, 0], ids=['bordered', 'overlapping'])
-def test_row_slices_feed_no_window_past_their_rows(tmp_path, pad):
-    """A row slice writes its own rows once, so it cannot fill the consumer's zero border (same) nor the rows its
-    neighbour's window also reads (valid)."""
-    with pytest.raises(ConfigRefused, match='rows past its slice'):
-        lower(_padded_pair_model(pad=pad), tmp_path, ROW_SPLIT, part=AIE1_PART)
+# Both convs of the padded pair split into the same two row bands: the second reads its halo from its neighbours.
+HALO_SPLIT = {**ROW_SPLIT, 'd': {'parallelism': {'contract': 'outer', 'cas_num': 2}}}
+
+
+@pytest.mark.parametrize(
+    'part, shared',
+    [(PART, [True] * 4), (MLV2_PART, [True] * 4), (AIE1_PART, [True, True, True, False])],
+    ids=['aie-ml', 'aie-mlv2', 'aie1'],
+)
+def test_row_bands_hand_their_neighbours_their_halo(tmp_path, part, shared):
+    """The same-padded 3x3 conv reads, beside each producer band's own rows, band 0's last row (band 1's top halo)
+    and band 1's first row (band 0's bottom halo): each a buffer of its own with one reader, so every hand-over is
+    shared memory where both ends reach it. On AIE1 a band on an odd row writes its rows in its own tile, which the
+    neighbouring bands' readers do not reach: band 1's first row is a planned DMA copy."""
+    ctx = lower(_padded_pair_model(), tmp_path, HALO_SPLIT, part=part)
+    b, d = ctx.ir.execution.get('b_aie'), ctx.ir.execution.get('d_aie')
+    assert b.variant.variant_id == d.variant.variant_id == 'conv2d.b.r.halo.v1'
+    tensor = b.node.outputs[0].name
+    assert b.config.io_views[tensor] == d.config.io_views[tensor] and d.config.io_views[tensor].tile[1] == H // 2 + 2
+    sent = b.variant.kernel_params(b.node, b.config)
+    assert (sent['halo_top'], sent['halo_bottom'], sent['send_first'], sent['send_last']) == (0, 0, 1, 1)
+    params = d.variant.kernel_params(d.node, d.config)
+    assert (params['halo_top'], params['own_rows'], params['halo_bottom'], params['in_rows']) == (1, 4, 1, 6)
+    assert (params['send_first'], params['send_last']) == (0, 0)
+    assert b.ports.outputs[tensor].endpoints == (
+        ('kk[0].out[0]',),
+        ('kk[1].out[0]',),
+        ('kk[0].out[1]',),
+        ('kk[1].out[1]',),
+    )
+    assert d.ports.inputs[tensor].endpoints == (('kk[0].in[0]',), ('kk[1].in[0]',), ('kk[1].in[1]',), ('kk[0].in[1]',))
+    realized = {e['target']: e.get('realization') for e in ctx.ir.physical.plan['direct_edges']}
+    assert [realized[f'd_aie.in1[{port}]'] == 'shared_memory' for port in range(4)] == shared
+    assert ctx.ir.physical.plan['buffers'] == []
+
+
+def _halo_chain_model(size=12):
+    """A boundary conv, then two same-padded 3x3 convs, the last with a fused 2x2 max pool, flattened into a Dense:
+    split into three row bands, the first conv only sends its edge rows, the second reads its halo and sends its own
+    edge rows, and the last reads its halo; each of its bands' pooled pixels is one contiguous slice of the Dense's
+    K."""
+    nodes: list = []
+    inits: list = []
+    _start(nodes, inits)
+    _conv(nodes, inits, 'x_nchw', 'a', 'b', CIN, 16, 3, pad=1, relu=True, seed=51)
+    _conv(nodes, inits, 'a', 'c', 'd', 16, 16, 3, pad=1, relu=True, seed=52)
+    _conv(nodes, inits, 'c', 'e_out', 'e', 16, 16, 3, pad=1, relu=True, seed=54)
+    inits += _qparams('po', frac=FRAC)
+    nodes.append(helper.make_node('MaxPool', ['e_out'], ['p_pool'], name='p', kernel_shape=[2, 2], strides=[2, 2]))
+    qdq(nodes, 'p_pool', 'p', 'po')
+    _head(nodes, inits, 'p', (size // 2) ** 2 * 16, seed=53)
+    return make_model(
+        'conv_halo_chain',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [1, size, size, CIN])],
+        outputs=[('y', TensorProto.FLOAT, [1, CLASSES])],
+        initializers=inits,
+    )
+
+
+HALO_CHAIN = {
+    'b': {'parallelism': {'contract': 'outer', 'cas_num': 3}},
+    'd': {'parallelism': {'contract': 'outer', 'cas_num': 3}},
+    'e': {'parallelism': {'contract': 'outer', 'cas_num': 3}},
+    'fc': {'parallelism': {'cas_num': 1, 'cas_length': 3}},
+}
+
+
+@pytest.mark.parametrize('bands', [4, 8])
+def test_row_bands_down_to_one_row_share_every_halo(tmp_path, bands):
+    """Any band count that splits the rows, down to bands of one row -- the halo of a 3x3 window: every band but
+    the edge ones reads both neighbours, and every hand-over is one shared buffer."""
+    split = {name: {'parallelism': {'contract': 'outer', 'cas_num': bands}} for name in ('b', 'd')}
+    ctx = lower(_padded_pair_model(), tmp_path, split)
+    d = ctx.ir.execution.get('d_aie')
+    assert d.ports.inputs[d.node.inputs[0].name].count == bands + 2 * (bands - 1)
+    legs = [e for e in ctx.ir.physical.plan['direct_edges'] if e['target'].startswith('d_aie.')]
+    assert len(legs) == bands + 2 * (bands - 1) and {e['realization'] for e in legs} == {'shared_memory'}
+    assert ctx.ir.physical.plan['buffers'] == []
+
+
+def test_row_bands_placed_apart_plan_their_halo_as_dma(tmp_path):
+    """Placed where no tile's memory reaches both ends, every hand-over is a planned DMA copy, and none is taken
+    for shared memory."""
+    directives = {
+        'b': {**HALO_SPLIT['b'], 'placement': {'col': 9, 'row': 0}},
+        'd': {**HALO_SPLIT['d'], 'placement': {'col': 5, 'row': 0}},
+    }
+    ctx = lower(_padded_pair_model(), tmp_path, directives)
+    legs = [e for e in ctx.ir.physical.plan['direct_edges'] if e['target'].startswith('d_aie.')]
+    assert len(legs) == 4 and {e['realization'] for e in legs} == {'dma'}
+
+
+def test_row_bands_refuse_a_halo_they_cannot_exchange(tmp_path):
+    with pytest.raises(ConfigRefused, match='cannot feed a consumer whose window reads'):
+        lower(_padded_pair_model(pad=0), tmp_path / 'valid', HALO_SPLIT)
+    # A window that changes the height or strides: its producer's bands are not its own, so they send it nothing.
+    with pytest.raises(ConfigRefused, match='cannot feed a consumer whose window reads'):
+        lower(_padded_pair_model(k=5, pad=1), tmp_path / 'height', HALO_SPLIT)
+    with pytest.raises(ConfigRefused, match='cannot feed a consumer whose window reads'):
+        lower(_padded_pair_model(stride=2), tmp_path / 'strided', HALO_SPLIT)
+    with pytest.raises(ConfigRefused, match='does not split 8 output rows'):
+        odd = {name: {'parallelism': {'contract': 'outer', 'cas_num': 3}} for name in ('b', 'd')}
+        lower(_padded_pair_model(), tmp_path / 'odd', odd)
+    with pytest.raises(ConfigRefused, match='window and output need 16512 B of bank 0 and 3'):
+        lower(_padded_pair_model(size=24), tmp_path / 'bank', HALO_SPLIT)
+    with pytest.raises(ConfigRefused, match='reads 2 rows past each of its bands of 1 rows'):
+        ones = {name: {'parallelism': {'contract': 'outer', 'cas_num': 8}} for name in ('b', 'd')}
+        lower(_padded_pair_model(k=5, pad=2), tmp_path / 'deep', ones)
+    with pytest.raises(ConfigRefused, match='producer must be split into the same row bands'):
+        lower(_padded_pair_model(), tmp_path / 'whole', {**HALO_SPLIT, 'b': {'parallelism': {'cas_num': 1}}})
+    with pytest.raises(ConfigRefused, match='a halo band is one tile'):
+        cascade = {'parallelism': {'contract': 'outer', 'cas_num': 2, 'cas_length': 2}}
+        lower(_padded_pair_model(), tmp_path / 'cascade', {**HALO_SPLIT, 'd': cascade})
 
 
 def test_stream_conv_carries_the_logical_tensor(tmp_path):
@@ -517,7 +775,6 @@ def test_stream_conv_matches_onnx(tmp_path, part):
         {'x_q': feeds},
         STREAM_DIRECTIVES,
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=part,
@@ -540,7 +797,8 @@ def test_a_graph_output_off_a_memory_tile_moves_whole_plio_beats(tmp_path, part)
     _start(nodes, inits)
     _conv(nodes, inits, 'x_nchw', 'a1', 'c1', CIN, 8, 3, pad=1, relu=True, seed=1)
     _head(nodes, inits, 'a1', H * W * 8, seed=3)
-    ctx = lower(_model('conv_beats', nodes, inits), tmp_path, {'c1': {'parallelism': {'cas_num': 1}}}, part=part)
+    directives = {'c1': {'parallelism': {'cas_num': 1}}, 'fc': {'io_route': {'outputs': {'y': 'memtile'}}}}
+    ctx = lower(_model('conv_beats', nodes, inits), tmp_path, directives, part=part)
     plan = ctx.ir.physical.plan
     assert [b['tensor'] for b in plan['buffers']] == ['y']
     out = next(p for p in plan['io_ports'] if p['direction'] == 'output')
@@ -564,7 +822,6 @@ def test_stream_conv_moves_partial_channel_blocks(tmp_path):
         {'x_q': feed},
         STREAM_DIRECTIVES,
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=1,
         part=AIE1_PART,
@@ -585,7 +842,6 @@ def test_stream_conv_sends_partial_channel_blocks(tmp_path):
         {'x_q': feed},
         STREAM_DIRECTIVES,
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=1,
         part=AIE1_PART,
@@ -668,7 +924,7 @@ def test_shared_edge_needs_room_for_one_buffer(tmp_path):
     producer's tile, where no buffer of theirs is shared, and leaves no tile for the retiler whose
     frame it must share: placement refuses rather than accept a DMA hop."""
     directives = {'first': {'placement': {'col': 7, 'row': 0}}, 'second': {'placement': {'col': 8, 'row': 0}}}
-    with pytest.raises(ValueError, match='conflicts with another anchor'):
+    with pytest.raises(ConfigRefused, match='conflicts with another anchor'):
         lower(_strided_chain_model(), tmp_path, directives, part=AIE1_PART)
 
 
@@ -690,7 +946,6 @@ def test_strided_conv_matches_onnx(tmp_path, stride, k, cin, size):
         {'x_q': feeds},
         {},
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=AIE1_PART,
@@ -714,7 +969,6 @@ def test_vertical_only_stride_takes_the_plain_boundary(tmp_path):
         {'x_q': feeds},
         {},
         tmp_path / 'numeric',
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=AIE1_PART,
@@ -831,7 +1085,7 @@ def test_generated_graph_pins_the_frame(tmp_path):
     build needs no check of its own afterwards."""
     from aie4ml import from_onnx
 
-    config = {'Part': AIE1_PART, 'AIEConfig': {'BatchSize': 1, 'Iterations': 1}, 'LayerDirectives': {}}
+    config = {'Part': AIE1_PART, 'AIEConfig': {'Iterations': 1}, 'LayerDirectives': {}}
     from_onnx(_strided_chain_model(), config, output_dir=tmp_path, project_name='strided').write()
     params = (tmp_path / 'src' / 'parameters.h').read_text()
     assert '{ 0, 0, 2, 0, 3 }' in params  # the retiler's frame: its own tile
@@ -893,7 +1147,6 @@ def test_strided_conv_matches_onnx_on_the_core(tmp_path):
         {'x_q': feeds},
         {},
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=AIE1_PART,
@@ -922,7 +1175,6 @@ def test_wide_pixel_retiler_matches_onnx_on_the_core(tmp_path):
         {'x_q': feeds},
         {'b': {'parallelism': {'cas_num': 2}}},
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=AIE1_PART,
@@ -949,7 +1201,6 @@ def test_row_split_strided_conv_matches_onnx_on_the_core(tmp_path):
         {'x_q': feeds},
         ROW_SPLIT_X_CASCADE,
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=AIE1_PART,
@@ -974,7 +1225,6 @@ def test_stream_conv_matches_onnx_on_the_core(tmp_path):
         {'x_q': feeds},
         STREAM_DIRECTIVES,
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=AIE1_PART,
@@ -986,7 +1236,7 @@ def test_stream_conv_matches_onnx_on_the_core(tmp_path):
 @pytest.mark.requires_vitis
 def test_padded_conv_pair_matches_onnx_on_aie_mlv2(tmp_path):
     assert_x86_matches_onnx(
-        _padded_pair_model(), {'x_q': _feed()}, {}, tmp_path, batch=1, frac=FRAC, max_code_diff=0, part=MLV2_PART
+        _padded_pair_model(), {'x_q': _feed()}, {}, tmp_path, frac=FRAC, max_code_diff=0, part=MLV2_PART
     )
 
 
@@ -996,7 +1246,7 @@ def test_outer_split_matches_onnx(tmp_path, part):
     """Same-padded conv split by rows into two slices: the halo rows and the delivered top/bottom border
     are what this checks, so any mistake in the slice windows shows up as wrong pixels."""
     assert_x86_matches_onnx(
-        _row_split_model(), {'x_q': _feed()}, ROW_SPLIT, tmp_path, batch=1, frac=FRAC, max_code_diff=1, part=part
+        _row_split_model(), {'x_q': _feed()}, ROW_SPLIT, tmp_path, frac=FRAC, max_code_diff=1, part=part
     )
 
 
@@ -1048,7 +1298,6 @@ def test_depthwise_core_matches_onnx(tmp_path, part):
         {'x_q': feeds},
         DEPTHWISE_ROWS,
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=part,
@@ -1071,7 +1320,53 @@ def test_conv_chain_matches_onnx(conv_model, tmp_path, part):
         {'x_q': feeds},
         directives,
         tmp_path,
-        batch=1,
+        frac=FRAC,
+        max_code_diff=0,
+        part=part,
+        iterations=6,
+        per_iteration=True,
+    )
+
+
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize('part', [AIE1_PART, PART, MLV2_PART], ids=['aie1', 'aie-ml', 'aie-mlv2'])
+def test_channel_chains_of_a_flattened_conv_match_onnx(tmp_path, part):
+    """Both heads of the sharded model through the DMAs that realize them, direct and through a memory tile; AIE1
+    has no memory tile, so there `fb` takes a stage per chain too."""
+    directives = SHARDED if part != AIE1_PART else {**SHARDED, 'fb': {'parallelism': {'cas_num': 1, 'cas_length': 2}}}
+    feeds = np.random.default_rng(5).integers(-40, 40, size=(2, 1, H, W, CIN), dtype=np.int8)
+    assert_aie_matches_onnx(
+        _sharded_heads_model(),
+        {'x_q': feeds},
+        directives,
+        tmp_path,
+        frac=FRAC,
+        max_code_diff=0,
+        part=part,
+        iterations=2,
+        per_iteration=True,
+    )
+
+
+def test_row_bands_on_aie1_refuse_a_tile_short_of_dma_channels(tmp_path):
+    """On AIE1 the halo rows of an odd-row band travel by DMA, and the middle conv's odd row sends two of them beside
+    its output to the Dense: three MM2S buffers on one tile, which has two channels. Refused before Vitis, whose
+    placer would only report a failed placement."""
+    with pytest.raises(ConfigRefused, match=r'3 buffers need its MM2S DMA .* which has 2 channels'):
+        lower(_halo_chain_model(), tmp_path, HALO_CHAIN, part=AIE1_PART)
+
+
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize('part', [PART, MLV2_PART], ids=['aie-ml', 'aie-mlv2'])
+def test_row_bands_exchanging_their_halo_match_onnx(tmp_path, part):
+    """Six iterations of distinct inputs through the three-band chain: every band reads rows its neighbours write
+    in buffers of their own, so a lock released early would show as another iteration's rows."""
+    feeds = np.random.default_rng(13).integers(-40, 40, size=(6, 1, 12, 12, CIN), dtype=np.int8)
+    assert_aie_matches_onnx(
+        _halo_chain_model(),
+        {'x_q': feeds},
+        HALO_CHAIN,
+        tmp_path,
         frac=FRAC,
         max_code_diff=0,
         part=part,
@@ -1137,10 +1432,84 @@ def test_int16_conv_matches_onnx(tmp_path, part):
         {'x_q': feeds},
         INT16_DIRECTIVES,
         tmp_path,
-        batch=1,
         frac=FRAC,
         max_code_diff=0,
         part=part,
         iterations=2,
         per_iteration=True,
     )
+
+
+def test_a_memory_tile_serves_only_the_readers_its_buffer_descriptors_cover(tmp_path):
+    """A flattened row read by a Dense cascade crosses a memory tile that zero-fills each reader's padded rows. A
+    row-wise ('outer') Dense pads its one row to two row blocks, 8 BDs a reader from 24-BD pools the even and the odd
+    channels each share: four readers fit beside the writer, eight would need a relay stage. A one-sample 'inner'
+    Dense reads a single row block, 4 BDs a reader, so eight fit."""
+    nodes, inits = [], []
+    _start(nodes, inits)
+    _conv(nodes, inits, 'x_nchw', 'a1', 'c1', CIN, 8, 3, pad=1, relu=True, seed=1)
+    _head(nodes, inits, 'a1', H * W * 8, seed=3)
+    model = _model('bd_head', nodes, inits)
+    held = {'c1': {'parallelism': {'cas_num': 1, 'cas_length': 1}}}
+
+    def readers(ctx):
+        return [
+            len(b['readers']) for b in ctx.ir.physical.plan['buffers'] if b['writers'][0]['source'].startswith('c1')
+        ]
+
+    def fc(cas_length, **split):
+        return {**held, 'fc': {'parallelism': {'cas_num': 1, 'cas_length': cas_length, **split}}}
+
+    assert readers(lower(model, tmp_path / 'four', fc(4, contract='outer'))) == [4]
+    with pytest.raises(ConfigRefused, match=r'1 writers and 8 readers need \[36, 32\] BDs'):
+        lower(model, tmp_path / 'eight', fc(8, contract='outer'))
+    assert readers(lower(model, tmp_path / 'one', fc(8))) == [8]
+
+
+# --------------------------------------------------------------------------- #
+# convs meeting in an elementwise Add
+# --------------------------------------------------------------------------- #
+
+
+def _residual_model():
+    """Two strided 3x3 convs of the input whose 32-channel 4x4 outputs meet in an Add, then a 1x1 conv: the NCHW
+    Add's shape differs from its NHWC tensor's."""
+    nodes: list = []
+    inits: list = []
+    _start(nodes, inits)
+    _conv(nodes, inits, 'x_nchw', 'main', 'main_c', CIN, 32, 3, pad=1, stride=2, relu=False, seed=32)
+    _conv(nodes, inits, 'x_nchw', 'skip', 'skip_c', CIN, 32, 3, pad=1, stride=2, relu=False, seed=33)
+    nodes.append(helper.make_node('Add', ['main', 'skip'], ['sum_raw'], name='sum'))
+    inits += _qparams('sumo', frac=FRAC)
+    qdq(nodes, 'sum_raw', 'sum', 'sumo')
+    _conv(nodes, inits, 'sum', 'proj', 'proj_c', 32, 8, 1, pad=0, relu=False, seed=34)
+    nodes.append(helper.make_node('Transpose', ['proj'], ['y'], perm=[0, 2, 3, 1], name='to_nhwc'))
+    return make_model(
+        'conv_residual',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [1, H, W, CIN])],
+        outputs=[('y', TensorProto.FLOAT, [1, H // 2, W // 2, 8])],
+        initializers=inits,
+    )
+
+
+def test_an_add_of_nchw_activations_is_their_nhwc_tensor(tmp_path):
+    """ONNX adds the NCHW views of two conv outputs; the sum is the canonical NHWC tensor they view, which the next
+    conv reads as 32 channels."""
+    from aie4ml import from_onnx
+
+    model = from_onnx(_residual_model(), {'Part': PART}, output_dir=tmp_path / 'proj', project_name='proj')
+    add = next(node for node in model.context.ir.logical if node.name == 'sum_aie')
+    assert tuple(add.outputs[0].shape) == (1, H // 2, W // 2, 32)
+
+
+def test_an_add_takes_the_frame_its_operands_arrive_in(tmp_path):
+    """A conv's frame is stored channel block by channel block; an add sums element by element, so it takes that
+    frame as the layout of all its tensors: no memory tile, one operand in shared memory, the other by DMA."""
+    ctx = lower(_residual_model(), tmp_path, part=PART)
+    plan = ctx.ir.physical.plan
+    assert plan['buffers'] == []
+    edges = {(e['source'].split('.')[0], e['target']): e.get('realization') for e in plan['direct_edges']}
+    assert edges[('main_c_aie', 'sum_aie.in1[0]')] == 'shared_memory'
+    assert edges[('skip_c_aie', 'sum_aie.in2[0]')] == 'dma'
+    assert edges[('sum_aie', 'proj_c_aie.in1[0]')] == 'shared_memory'

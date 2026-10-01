@@ -92,7 +92,8 @@ class OpImplVariant:
     param_template: ClassVar[str] = ''
     plevel: ClassVar[int] = 10  # higher value = higher selection priority
     kernel_transposes_microtile: ClassVar[bool] = False
-    port_kind: ClassVar[str] = PORT_KIND_BUFFER  # what the `ports` directive selects on
+    input_port_kind: ClassVar[str] = PORT_KIND_BUFFER
+    output_port_kind: ClassVar[str] = PORT_KIND_BUFFER
     # Directives read beyond placement, io_route and ports, which every variant honours; others are refused.
     supported_directives: ClassVar[frozenset] = frozenset()
 
@@ -137,6 +138,16 @@ class OpImplVariant:
     def output_port_count(self, _node: OpNode, config: Any) -> Optional[int]:
         return int(config.parallelism.cas_num)
 
+    def output_inner_shards(self, _node: OpNode, _config: Any, _tensor_name: str) -> Optional[Tuple[int, int]]:
+        """(shards, width) when the ports store the output's inner axis shard by shard (TensorContract), else
+        None."""
+        return None
+
+    def input_inner_shards(self, _node: OpNode, _config: Any, _tensor_name: str) -> Optional[Tuple[int, int]]:
+        """The shard-by-shard order this instance reads an input in: its producer's, adopted at resolution, or None
+        where it reads the logical order."""
+        return None
+
     def pack(self, inst: ExecutionInstance) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -149,9 +160,7 @@ class OpImplVariant:
     def output_precision(self, config: Any) -> Any:
         return config.precision['output']
 
-    def describe_output_staging(
-        self, _node: OpNode, _config: Any, _tensor_name: str, _port: int, _buf_dims: Any = None
-    ) -> Any:
+    def describe_output_staging(self, _node: OpNode, _config: Any, _tensor_name: str, _port: int) -> Any:
         return None
 
     def describe_input_staging(
@@ -160,7 +169,6 @@ class OpImplVariant:
         _config: Any,
         _tensor_name: str,
         _port: int,
-        _buf_dims: Any = None,
         _producer: Optional[OpNode] = None,
     ) -> Any:
         return None

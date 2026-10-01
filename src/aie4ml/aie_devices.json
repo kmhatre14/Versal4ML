@@ -2,6 +2,7 @@
   "generations": {
     "AIE": {
       "VectorBytes": 32,
+      "Int8MacsPerCycle": 128,
       "TileMemBytes": 32768,
       "BankCount": 4,
       "Memory": {
@@ -18,10 +19,14 @@
       "MaxMemTileOutPorts": 0,
       "CascadeLayout": "alternating_horizontal",
       "PLIOWidthBits": 128,
-      "StoreBytes": 32
+      "StoreBytes": 32,
+      "Dma": {
+        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 2, "ZeroPadding": false}
+      }
     },
     "AIE-ML": {
       "VectorBytes": 64,
+      "Int8MacsPerCycle": 256,
       "TileMemBytes": 65536,
       "BankCount": 4,
       "Memory": {
@@ -38,10 +43,15 @@
       "MaxMemTileOutPorts": 8,
       "CascadeLayout": "uniform_right",
       "PLIOWidthBits": 128,
-      "StoreBytes": 32
+      "StoreBytes": 32,
+      "Dma": {
+        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
+        "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true}
+      }
     },
     "AIE-MLV2": {
       "VectorBytes": 64,
+      "Int8MacsPerCycle": 512,
       "TileMemBytes": 65536,
       "BankCount": 4,
       "Memory": {
@@ -58,7 +68,11 @@
       "MaxMemTileOutPorts": 8,
       "CascadeLayout": "uniform_right",
       "PLIOWidthBits": 128,
-      "StoreBytes": 64
+      "StoreBytes": 64,
+      "Dma": {
+        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
+        "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true}
+      }
     }
   },
   "parts": {
@@ -69,8 +83,7 @@
       "Rows": 8,
       "PLColumnStart": 6,
       "RowStart": 0,
-      "PLClockFreqMHz": 312.5,
-      "AIEClockFreqMHz": 1250
+      "PLClockFreqMHz": 312.5
     },
     "xcvp2802-vsva5601-2mhp-e-s": {
       "DeviceName": "VP2802",
@@ -79,8 +92,7 @@
       "Rows": 8,
       "PLColumnStart": 6,
       "RowStart": 0,
-      "PLClockFreqMHz": 312.5,
-      "AIEClockFreqMHz": 1250
+      "PLClockFreqMHz": 312.5
     },
     "xcve2802-vsvh1760-2mp-e-s": {
       "DeviceName": "VE2802",
@@ -99,8 +111,7 @@
         "Blocks": 264,
         "Depth": 4096,
         "WidthBits": 72
-      },
-      "AIEClockFreqMHz": 1000
+      }
     },
     "xc2ve3858-ssva2112-2mp-e-s": {
       "DeviceName": "2VE3858",
@@ -109,8 +120,7 @@
       "Rows": 4,
       "PLColumnStart": 4,
       "RowStart": 0,
-      "PLClockFreqMHz": 312.5,
-      "AIEClockFreqMHz": 1250
+      "PLClockFreqMHz": 312.5
     }
   },
   "platforms": {

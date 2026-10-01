@@ -103,7 +103,7 @@ class TransportCollector:
                 consumer, slice_tensor, consumer_group, source_name,
                 int(slice_view['axis']), int(slice_view['start']), int(slice_view['extent']),
             )
-        ports, offset_base, buffer_dimension = self._slice_producer_ports(
+        ports, offset_base = self._slice_producer_ports(
             producer,
             source_name,
             view.axis,
@@ -118,7 +118,6 @@ class TransportCollector:
                 producer_group,
                 ports=ports,
                 offset_base=offset_base,
-                buffer_dimension=buffer_dimension,
             ),
             Endpoint(consumer, slice_tensor, consumer_group),
         )
@@ -169,7 +168,7 @@ class TransportCollector:
 
     def _slice_producer_ports(
         self, producer: OpNode, source_tensor: str, axis: int, start: int, extent: int
-    ) -> Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]:
+    ) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
         inst = self._kernel_inst(producer)
         view = inst.port_views[source_tensor]
         axis_dim = self._view_axis_to_buffer_dim(view, axis)
@@ -178,7 +177,7 @@ class TransportCollector:
 
         overlapping = []
         for port in range(total_ports):
-            desc = inst.variant.describe_output_staging(producer, inst.config, source_tensor, port, None)
+            desc = inst.variant.describe_output_staging(producer, inst.config, source_tensor, port)
             port_start, port_end = self._descriptor_axis_range(desc, axis_dim)
             if port_start < end and port_end > start:
                 overlapping.append((int(port), port_start, port_end, desc))
@@ -198,15 +197,15 @@ class TransportCollector:
                 raise ConfigRefused(
                     f'{source_tensor}: slice range [{start}, {end}) does not align exactly with producer ports.'
                 )
-            dims = list(overlapping[0][3]['buffer_dimension'])
-            dims[axis_dim] = int(extent)
-            base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
-            return tuple(port for port, _, _, _ in overlapping), base, tuple(dims)
+            rank = len(overlapping[0][3]['buffer_dimension'])
+            base = tuple(int(start) if dim == axis_dim else 0 for dim in range(rank))
+            return tuple(port for port, _, _, _ in overlapping), base
 
         # Sub-port ("packed") slice: exactly ONE port overlaps and it strictly contains
-        # the slice, so the sub-range can be read via offset_base + a narrowed
-        # buffer_dimension. This covers the class-token slice (token 0 of a
-        # row-partitioned producer, which lands wholly inside that producer's port 0).
+        # the slice, so the sub-range is read via offset_base: the memory tile holds every
+        # coordinate its walks visit (the producer's whole port, shifted by offset_base, and
+        # the consumer's slice), so no narrowed buffer_dimension is needed. This covers the
+        # class-token slice (token 0 of a row-partitioned producer, inside its port 0).
         #
         # The single-port requirement is load-bearing. If the producer partitions a
         # DIFFERENT axis than the one being sliced (e.g. a feature-partitioned residual
@@ -218,10 +217,8 @@ class TransportCollector:
         if len(overlapping) == 1:
             port, port_start, port_end, desc = overlapping[0]
             if port_start <= start and port_end >= end:
-                dims = list(desc['buffer_dimension'])
-                dims[axis_dim] = int(extent)
-                base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
-                return (port,), base, tuple(dims)
+                base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(desc['buffer_dimension'])))
+                return (port,), base
             raise ConfigRefused(
                 f'{source_tensor}: slice range [{start}, {end}) crosses producer port {port} '
                 f'range [{port_start}, {port_end}); packed slice/relay is not implemented.'
@@ -296,7 +293,7 @@ class TransportCollector:
         view = inst.port_views[concat_tensor]
         axis_dim = self._view_axis_to_buffer_dim(view, axis)
         for port in range(total_ports):
-            desc = inst.variant.describe_input_staging(consumer, inst.config, concat_tensor, port, None, None)
+            desc = inst.variant.describe_input_staging(consumer, inst.config, concat_tensor, port, None)
             start, end = self._descriptor_axis_range(desc, axis_dim)
 
             owners = [name for name, lo, hi in slices if start >= lo and end <= hi]
@@ -389,7 +386,7 @@ class TransportCollector:
             )
         if value.producer is not None:
             raise RuntimeError(
-                f'{logical_tensor}: {view_kind} source producer {value.producer!r} has no resolved ' 'execution output.'
+                f'{logical_tensor}: {view_kind} source producer {value.producer!r} has no resolved execution output.'
             )
         if source_name not in self.execution.graph_inputs:
             raise RuntimeError(

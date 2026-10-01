@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ..errors import ConfigRefused
 from ..ir import get_backend_context
 from ..ir.graph import (
     ExecutionInput,
@@ -11,7 +12,7 @@ from ..ir.graph import (
     input_role,
 )
 from ..op_impls import get_family_resolver_registry
-from ..op_impls.utils.io import check_io_view, normalized_staging, resolve_io_route
+from ..op_impls.utils.io import check_io_view, resolve_io_route
 from .base import AIEPass
 
 
@@ -26,9 +27,10 @@ def output_contracts(inst: ExecutionInstance) -> dict[str, TensorContract]:
         contracts[tensor] = TensorContract(
             contract=contract,
             port_staging=tuple(
-                normalized_staging(inst.variant.describe_output_staging(inst.node, inst.config, tensor, port, None))
-                for port in ports
+                inst.variant.describe_output_staging(inst.node, inst.config, tensor, port) for port in ports
             ),
+            inner_shards=inst.variant.output_inner_shards(inst.node, inst.config, tensor),
+            view=inst.port_views[tensor],
         )
     return contracts
 
@@ -47,11 +49,13 @@ def resolve_instance(node, device, input_contracts, parallelism=None) -> Executi
     )
     _check_transposed_views(node, config, variant)
     variant.validate_config(node, config, device)
+    _check_fits_array(node, variant.footprint(node, config), device)
     ports = variant.build_ports(node, config)
     variant.validate_ports(node, ports, device)
 
     inputs = tuple(ExecutionInput(t.name, input_role(node, t.name)) for t in node.inputs if not t.is_parameter)
     outputs = tuple(t.name for t in node.outputs)
+    _check_port_frames(node, config, variant, ports)
     return ExecutionInstance(
         node=node,
         variant=variant,
@@ -67,9 +71,38 @@ def resolve_instance(node, device, input_contracts, parallelism=None) -> Executi
     )
 
 
+def _check_fits_array(node, footprint, device) -> None:
+    """A kernel graph larger than the array placement searches can never be placed."""
+    columns, rows = int(device.columns) - int(device.column_start), int(device.rows) - int(device.row_start)
+    if footprint.width > columns or footprint.height > rows:
+        raise ConfigRefused(
+            f'{node.name}: its kernel graph spans {footprint.width}x{footprint.height} tiles (columns x rows), beyond '
+            f'the {columns}x{rows} tiles of the {device.platform} array; split it the other way.'
+        )
+
+
+def _check_port_frames(node, config, variant, ports) -> None:
+    """Transport reads a port's staging as where its buffer sits in the op's frame (`offset`) and which element of
+    the tensor that is (`logical_origin`), so all the ports of one tensor place the frame at one origin."""
+    for bindings, describe in (
+        (ports.inputs, lambda tensor, port: variant.describe_input_staging(node, config, tensor, port, None)),
+        (ports.outputs, lambda tensor, port: variant.describe_output_staging(node, config, tensor, port)),
+    ):
+        for tensor, binding in bindings.items():
+            origins = set()
+            for port in range(int(binding.count)):
+                staging = describe(tensor, port)
+                origins.add(tuple(int(o) - int(b) for o, b in zip(staging['logical_origin'], staging['offset'])))
+            if len(origins) > 1:
+                raise RuntimeError(
+                    f"{node.name}: the ports of {tensor!r} place its frame at {sorted(origins)}; each port's "
+                    '`logical_origin` must be its `offset` from one frame origin.'
+                )
+
+
 def _check_transposed_views(node, config, variant) -> None:
-    """A folded transpose needs both halves: the DMA walks the microtile grid in view order and
-    the kernel transposes each block on load. Refuse rather than feed a kernel permuted data.
+    """A transposed view holds each block in the tensor's order, not the view's: only a kernel that transposes the
+    blocks it loads may read one, and only in blocks. Refuse rather than feed a kernel permuted data.
     """
 
     for name, view in (getattr(config, 'io_views', None) or {}).items():

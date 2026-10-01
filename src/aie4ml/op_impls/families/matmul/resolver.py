@@ -78,7 +78,17 @@ def _supported_microtile_options(generation: str, lhs_dtype, rhs_dtype):
     return list(MICROTILE_OPTIONS.get(select_generation_key(generation), {}).get(key, []))
 
 
-def _resolve_tile_cfg(node, device, lhs_dtype, rhs_dtype, required_lhs_microtile=None) -> MatmulMicrotileConfig:
+def _resolve_tile_cfg(
+    node, device, lhs_dtype, rhs_dtype, required_lhs_microtile=None, preferred_lhs_microtile=None, fewest_rows=False
+) -> MatmulMicrotileConfig:
+    """The microtile a directive pins, else one the producer's must match (`required_lhs_microtile`), else the
+    producer's where the part offers it (`preferred_lhs_microtile`), else the first -- or, `fewest_rows`, the fewest
+    rows among those whose output a Dense of the same microtile reads directly (K == N).
+
+    The first is the generation's default; others can be slower (int8 Dense on AIE-ML at 64x64x64: 8x8x4 took 2234
+    cc against 4x8x8's 1122). Operands are read in whole microtiles, and a hand-over whose producer writes other
+    blocks goes through a memory tile: stacking the producer's smaller blocks into one operand instead kept it direct
+    but ran 3x to 8x slower (8x8x8 reading 4x8 blocks: 127 cc against 38 at 16x16x16, 8484 against 1050 at 64^3)."""
     microtiling_cfg = node.directives.get('microtiling')
     if microtiling_cfg is not None and len(microtiling_cfg) != 3:
         raise ValueError(f'{node.name}: microtiling needs microtile_m, microtile_k and microtile_n.')
@@ -115,7 +125,14 @@ def _resolve_tile_cfg(node, device, lhs_dtype, rhs_dtype, required_lhs_microtile
                 f'Generation={device.generation}.'
             )
 
-    default_m, default_k, default_n = options[0]
+    if preferred_lhs_microtile is not None:
+        preferred = (int(preferred_lhs_microtile.outer), int(preferred_lhs_microtile.inner))
+        options = [option for option in options if option[:2] == preferred] or options
+    if fewest_rows:
+        chaining = [option for option in options if option[1] == option[2]] or options
+        default_m, default_k, default_n = min(chaining, key=lambda option: option[0])
+    else:
+        default_m, default_k, default_n = options[0]
     return MatmulMicrotileConfig(microtile_m=default_m, microtile_k=default_k, microtile_n=default_n)
 
 
@@ -149,6 +166,9 @@ def _parallelism_candidate(
     tile_outer = align_up(tile_outer_raw, outer_granularity) if row_wise else full_outer
     if row_wise and tile_outer * cas_num > full_outer:
         # Padding a row-slice past the real M would compute rows that do not exist.
+        return None
+    # The ports cut each axis, padded as a whole, into slices: a slice that starts past the tensor holds nothing.
+    if (cas_length - 1) * tile_inner_lhs >= in_shape or (not row_wise and (cas_num - 1) * tile_inner_rhs >= out_shape):
         return None
 
     bank_usage = _tile_bank_usage(
@@ -202,12 +222,17 @@ def _partition_ranges(node, device, microtiling: MatmulMicrotileConfig, contract
     return range(1, max_chains + 1), range(1, max_lengths + 1)
 
 
+def _rows_span_axes(lhs_shape) -> bool:
+    """Whether the rows an 'outer' split divides span more than one axis: a leading axis longer than one."""
+    return any(int(dim) > 1 for dim in lhs_shape[:-2])
+
+
 def matmul_parallelism_candidates(node, device) -> tuple[Dict[str, Any], ...]:
     """Every (contract, cas_num, cas_length) the tiling search would try under any microtile the precision allows;
     whether one fits is the tiling's to decide."""
     precision, _ = resolve_operand_precision(node, device)
-    rank = len(view_shape(node, input_tensor_for_role(node, 'lhs'), 'inputs'))
-    contracts = sorted(STAGING_CONTRACTS) if rank <= 2 else ['inner']  # rows of a rank-3 input span its leading axes
+    lhs_shape = view_shape(node, input_tensor_for_role(node, 'lhs'), 'inputs')
+    contracts = ['inner'] if _rows_span_axes(lhs_shape) else sorted(STAGING_CONTRACTS)
     found = set()
     for m, k, n in _supported_microtile_options(device.generation, precision['lhs'], precision['rhs']):
         microtiling = MatmulMicrotileConfig(microtile_m=m, microtile_k=k, microtile_n=n)
@@ -224,6 +249,7 @@ def _resolve_parallelism(
     precision: Dict[str, AIEDataType],
     contract: str,
     parallel_cfg: Dict[str, Any],
+    row_blocks: int = 2,
 ) -> MatmulTiling:
     lhs_tensor = input_tensor_for_role(node, 'lhs')
     rhs_tensor = input_tensor_for_role(node, 'rhs')
@@ -231,10 +257,10 @@ def _resolve_parallelism(
     in_shape = lhs_shape[-1]
     out_shape = view_shape(node, node.outputs[0], 'outputs')[-1]
     cas_num, cas_length = int(parallel_cfg.get('cas_num', 1)), int(parallel_cfg.get('cas_length', 1))
-    if contract == 'outer' and len(lhs_shape) > 2:
+    if contract == 'outer' and _rows_span_axes(lhs_shape):
         raise ConfigRefused(
-            f"{node.name}: its rank-{len(lhs_shape)} input cannot be split by rows (contract 'outer'): the rows span "
-            'its leading axes.'
+            f"{node.name}: its input {tuple(lhs_shape)} cannot be split by rows (contract 'outer'): the rows span "
+            'more than one axis.'
         )
 
     lhs_bytes = element_bytes(precision['lhs'])
@@ -243,7 +269,7 @@ def _resolve_parallelism(
 
     lhs_align = 2 * microtiling.microtile_k
     rhs_align = 2 * microtiling.microtile_n
-    outer_granularity = 2 * microtiling.microtile_m
+    outer_granularity = row_blocks * microtiling.microtile_m
 
     last_outer = int(lhs_shape[-2]) if len(lhs_shape) > 1 else 1
     outer_extent = int(math.prod(lhs_shape[:-1]))
@@ -274,13 +300,15 @@ def _resolve_parallelism(
     return tiling
 
 
-def _build_matmul_io_views(node, microtiling: MatmulMicrotileConfig, tiling: MatmulTiling) -> Dict[str, TensorView]:
+def _build_matmul_io_views(
+    node, microtiling: MatmulMicrotileConfig, tiling: MatmulTiling, row_blocks: int = 2
+) -> Dict[str, TensorView]:
     # 'outer' slices the rows across cas_num tiles and keeps N whole, so the output's inner
     # extent is one tile's N (not cas_num of them) and lhs/output carry a per-tile row slice.
     row_wise = tiling.contract == 'outer'
     full_inner_lhs = tiling.tile_inner_lhs * tiling.cas_length
     full_inner_out = tiling.tile_inner_rhs if row_wise else tiling.tile_inner_rhs * tiling.cas_num
-    outer_granularity = 2 * microtiling.microtile_m
+    outer_granularity = row_blocks * microtiling.microtile_m
 
     lhs_microtile = MicrotileShape(outer=int(microtiling.microtile_m), inner=int(microtiling.microtile_k))
     rhs_microtile = MicrotileShape(outer=int(microtiling.microtile_k), inner=int(microtiling.microtile_n))

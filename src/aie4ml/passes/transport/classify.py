@@ -3,7 +3,11 @@ from __future__ import annotations
 from ...errors import ConfigRefused
 from ...ir import get_backend_context
 from ...ir.graph import ROUTE_MODES
+from ...op_impls.utils.tensor_view import staging_tile_shape
 from ..base import AIEPass
+from .boundary import direct_boundary_access
+from .descriptors import describes_natural_order, rebase_descriptor_offset
+from .dma_resources import KERNEL_BUFFERS, tile_port_bds
 from .legality import direct_transport_failure, memtile_staging_failure, uses_stream
 from .model import Connection, TransportDecision
 
@@ -21,7 +25,7 @@ class ClassifyTransportEntries(AIEPass):
         for entry in entries:
             self._validate_entry(entry)
             leg = entry.consumers[0] if entry.consumers else Connection(entry.logical_tensor, entry.producer, None)
-            decision = classify_connection(leg, ctx.ir.execution, ctx.device.has_memtile)
+            decision = classify_connection(leg, ctx.ir.execution, ctx.device)
             changed = changed or entry.decision != decision
             entry.decision = decision
         return changed
@@ -40,13 +44,18 @@ class ClassifyTransportEntries(AIEPass):
             raise RuntimeError(f'{entry.logical_tensor}: internal transport entry has no consumer.')
 
 
-def classify_connection(leg: Connection, execution, has_memtile) -> TransportDecision:
+def classify_connection(leg: Connection, execution, device) -> TransportDecision:
     """How one transport leg is realised; `leg.consumer` is None for a graph output. Reads only the resolved
     instances and contracts in `execution`, so the parallelism search decides every leg by this rule too."""
     tensor, producer, consumer = leg.logical_tensor, leg.producer, leg.consumer
+    shards_failure = _inner_shards_failure(leg, execution)
+    if shards_failure is not None:
+        raise ConfigRefused(
+            f'{tensor}: {producer.node.name} stores its inner axis shard by shard, but {shards_failure}.'
+        )
     route = _route_policy(leg, execution)
     is_boundary = producer.node is None or consumer is None
-    has_memtile = bool(has_memtile)
+    has_memtile = bool(device.has_memtile)
 
     restage_failure = memtile_staging_failure(execution, leg.endpoints())
     if route == 'memtile' and restage_failure is not None:
@@ -59,7 +68,7 @@ def classify_connection(leg: Connection, execution, has_memtile) -> TransportDec
         if route == 'memtile':
             raise ConfigRefused(f'{tensor}: io_route=memtile requested on a stream port.')
         if not is_boundary:
-            failure = _direct_failure(leg, execution)
+            failure = direct_transport_failure(execution, leg.logical_tensor, leg.producer, leg.consumer)
             if failure is not None:
                 raise ConfigRefused(f'{tensor}: point-to-point ports cannot connect directly: {failure}.')
         return TransportDecision('direct', True)
@@ -67,10 +76,15 @@ def classify_connection(leg: Connection, execution, has_memtile) -> TransportDec
     if is_boundary:
         if route == 'memtile' and not has_memtile:
             raise ConfigRefused(f'{tensor}: io_route=memtile requested on a device without memory tiles.')
-        realization = 'direct' if route == 'direct' or (route == 'auto' and not can_memtile) else 'memtile'
+        if route == 'direct' or not can_memtile:
+            realization = 'direct'
+        elif route == 'memtile':
+            realization = 'memtile'
+        else:  # a memory tile adds a stage and streams the padding it zero-fills; take it only where it must
+            realization = 'direct' if _direct_boundary_failure(leg, execution, device) is None else 'memtile'
         return TransportDecision(realization, True if realization == 'direct' else None)
 
-    direct_failure = _direct_failure(leg, execution)
+    direct_failure = direct_transport_failure(execution, leg.logical_tensor, leg.producer, leg.consumer)
     staging_compatible = direct_failure is None
     if route == 'direct':
         if not staging_compatible:
@@ -87,8 +101,9 @@ def classify_connection(leg: Connection, execution, has_memtile) -> TransportDec
         if staging_compatible:
             realization = 'direct'
         elif not can_memtile:
+            memtile = restage_failure if has_memtile else 'the device has no memory tile'
             raise ConfigRefused(
-                f'{tensor}: AIE1 cannot directly connect this transport: {direct_failure}; '
+                f'{tensor}: cannot connect directly ({direct_failure}), nor through a memory tile ({memtile}); '
                 'relay/relayout is not implemented.'
             )
         else:
@@ -96,11 +111,59 @@ def classify_connection(leg: Connection, execution, has_memtile) -> TransportDec
     return TransportDecision(realization, staging_compatible)
 
 
-def _direct_failure(leg: Connection, execution) -> str | None:
-    consumer = leg.consumer
-    if execution.get(consumer.node.name).port_views[consumer.tensor].perm is not None:
-        return f'consumer {consumer.node.name}.{consumer.group} applies an input permutation'
-    return direct_transport_failure(execution, leg.logical_tensor, leg.producer, consumer)
+def _direct_boundary_failure(leg: Connection, execution, device) -> str | None:
+    """Why a PLIO cannot feed or drain this graph-boundary leg's kernel ports through the tile's own DMA, or None.
+    That DMA writes only the logical elements: padding rows may hold anything, since no row reads another, but an
+    input padded along its inner axis is summed across it, so only a memory tile, which zero-fills, may feed it.
+    Nor may one port's walk need more BDs than a tile has."""
+    output = leg.consumer is None
+    endpoint = leg.producer if output else leg.consumer
+    inst = execution.get(endpoint.node.name)
+    if output:
+        binding, element = inst.ports.outputs[endpoint.tensor], inst.variant.output_precision(inst.config)
+    else:
+        role = inst.input(endpoint.tensor).role
+        binding, element = inst.ports.inputs[endpoint.tensor], inst.variant.input_precision(inst.config, role)
+    for port in endpoint.selected_ports(binding.count):
+        if output:
+            staging = inst.variant.describe_output_staging(endpoint.node, inst.config, endpoint.tensor, port)
+        else:
+            staging = inst.variant.describe_input_staging(endpoint.node, inst.config, endpoint.tensor, port, None)
+            rebase_descriptor_offset(staging, endpoint.offset_base)
+            inner = int(staging['inner_dimension'])
+            if int(staging['io_tiling_dimension'][inner]) < staging_tile_shape(staging)[inner]:
+                return f'{endpoint.node.name}.{endpoint.group} pads its inner axis'
+        try:
+            access, _ = direct_boundary_access(
+                staging, staging['io_tiling_dimension'], element_bits=element.width, output=output
+            )
+        except ConfigRefused as refusal:
+            return str(refusal)
+        walk = None if describes_natural_order(access) else access
+        bds = tile_port_bds(walk, KERNEL_BUFFERS, device.tile_dma, device.generation, element.width)
+        if bds > device.tile_dma.bds:
+            return (
+                f'{endpoint.node.name}.{endpoint.group}[{port}] walks its layout with {bds} BDs, past a tile of '
+                f'{device.tile_dma.bds}'
+            )
+    return None
+
+
+def _inner_shards_failure(leg: Connection, execution) -> str | None:
+    """Why this leg would read a tensor stored shard by shard (TensorContract.inner_shards) as if it were in logical
+    order, or None: only a consumer that adopted that order may read it, and only whole."""
+    contract = execution.tensor_contracts.get(leg.producer.tensor)
+    shards = contract.inner_shards if contract is not None else None
+    if shards is None:
+        return None
+    if leg.consumer is None:
+        return 'a graph output leaves in logical order'
+    if leg.consumer.tensor != leg.producer.tensor:
+        return f'{leg.consumer.node.name} reads it through the view {leg.consumer.tensor!r}'
+    inst = execution.get(leg.consumer.node.name)
+    if inst.variant.input_inner_shards(inst.node, inst.config, leg.consumer.tensor) != shards:
+        return f'{leg.consumer.node.name} reads it in logical order'
+    return None
 
 
 def _route_policy(leg: Connection, execution) -> str:

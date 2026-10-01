@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
-from typing import Optional
+from typing import NamedTuple, Optional, Tuple
 
 from ....ir.graph import OpNode
 from ...utils import (
@@ -16,7 +17,6 @@ from ...utils import (
     build_staging_descriptor,
     canonical_buffer_axes,
     ordered_view_shape,
-    shared_consumer_spatial_access,
 )
 from .config import Pool2DConfig
 
@@ -37,6 +37,11 @@ def spatial_access_of(node: OpNode) -> SpatialAccess2D:
     )
 
 
+def reads_neighbour_rows(spatial: SpatialAccess2D) -> bool:
+    """Whether a window's output row reads input rows besides its own: a split by rows then overlaps."""
+    return spatial.window[0] > 1 or bool(spatial.pads[0]) or bool(spatial.pads[2])
+
+
 def fused_pool_of(node: OpNode) -> Optional[Pool2DConfig]:
     """The pool a conv2d node fuses into its epilogue, if any, from the trait FusePool left."""
     fused = node.traits.get('fused_pool')
@@ -54,12 +59,20 @@ def fused_pool_of(node: OpNode) -> Optional[Pool2DConfig]:
 
 
 def frame_view(
-    tensor, *, column_block: int, column_align: int, channel_slices: int = 1, row_slices: int = 1
+    tensor,
+    access: Optional[SpatialAccess2D],
+    *,
+    column_block: int,
+    column_align: int,
+    channel_slices: int = 1,
+    row_slices: int = 1,
 ) -> TensorView:
-    """The padded frame of one activation, as every op on either side of it sees it."""
+    """The padded frame of one activation laid out for the window `access` reads (None: no window). A producer
+    lays its output out for the window its consumers share (`shared_consumer_spatial_access`); a consumer reads its
+    input with its own window, the same frame whenever the two agree."""
     return build_padded_spatial_view(
         tensor.shape,
-        shared_consumer_spatial_access(tensor),
+        access,
         column_block=column_block,
         column_align=column_align,
         inner_block=CHANNEL_BLOCK,
@@ -67,6 +80,45 @@ def frame_view(
         row_slices=row_slices,
         # A producer stores whole register tiles of `column_align` pixels, so every row starts on one.
         row_bytes_align=math.lcm(ROW_ALIGN_PIXELS, column_align),
+    )
+
+
+class HaloPort(NamedTuple):
+    """Rows one band writes for a neighbour's window: `rows` rows of band `band`, from its row `first`, which band
+    `reader` reads."""
+
+    band: int
+    first: int
+    rows: int
+    reader: int
+
+
+def halo_ports(bands: int, band_rows: int, top: int, bottom: int) -> Tuple[HaloPort, ...]:
+    """The ports a row-banded frame carries after its `bands` own bands, whose windows read `top` rows of the band
+    above and `bottom` rows of the band below: for each pair of neighbouring bands b and b + 1, band b's last `top`
+    rows, then band b + 1's first `bottom` rows. Every one has a single reader, so it is shared memory wherever both
+    ends reach it."""
+    ports = []
+    for band in range(int(bands) - 1):
+        if top:
+            ports.append(HaloPort(band, int(band_rows) - int(top), int(top), band + 1))
+        if bottom:
+            ports.append(HaloPort(band + 1, 0, int(bottom), band))
+    return tuple(ports)
+
+
+def describe_band_staging(frame: TensorView, access: str, band_rows: int, port: int, halo: Tuple[HaloPort, ...]):
+    """Staging of port `port` of a frame split into row bands (`frame` cut into overlapping windows, as
+    `frame_view` cuts it): a band's window -- its own rows, which its producer band writes, and around them the
+    halo its reader fills -- or a halo port's rows (see `halo_ports`)."""
+    bands = int(frame.logical[1]) // int(band_rows)
+    if port < bands:
+        return describe_frame_staging(frame, access, 0, row_slice=port, row_step=band_rows)
+    band, first, rows, _ = halo[port - bands]
+    tile = (int(frame.tile[0]), int(rows), *(int(x) for x in frame.tile[2:]))
+    row = int(frame.origin[1]) + int(band) * int(band_rows) + int(first)
+    return describe_frame_staging(
+        dataclasses.replace(frame, tile=tile, tile_raw=tile), access, 0, row_step=int(rows), row_base=row
     )
 
 
@@ -117,19 +169,29 @@ def describe_logical_staging(view: TensorView, access: str, *, transfer_bytes: i
 
 
 def describe_frame_staging(
-    view: TensorView, access: str, port: int, *, row_slice: int = 0, row_step: int = 0, column_phases: int = 1
+    view: TensorView,
+    access: str,
+    port: int,
+    *,
+    row_slice: int = 0,
+    row_step: int = 0,
+    row_base: int = 0,
+    column_phases: int = 1,
+    fills_border: bool = False,
 ):
     """Staging of one port's window on a spatial frame.
 
     The frame holds `CHANNEL_BLOCK` channels per chunk with the chunk index outermost, so a port's
     share of the channels is a contiguous region -- which is what makes the channel axis the
     partition axis for both the cascade split and the 'inner' chain split. A row slice -- the
-    'outer' chain split -- is the other partition: it starts `row_slice * row_step` into the frame
-    and runs for the tile's rows, which overlap the neighbouring slices by the window span.
+    'outer' chain split -- is the other partition: it starts `row_base + row_slice * row_step` into the frame
+    and runs for the tile's rows: a window's slices overlap by the window span, a row band owns its rows.
 
     `column_phases` > 1 marks a frame whose columns are grouped by their residue modulo it, as a
     strided window reads them. Only a retiler writes one, and the marker keeps any frame in plain
     column order from ever matching it.
+
+    A read wants zeros where its window leaves the image, unless the reading kernel `fills_border` itself.
     """
     extras = {'storage_layout': STORAGE_LAYOUT_INNER_BLOCKED}
     if column_phases > 1:
@@ -139,10 +201,11 @@ def describe_frame_staging(
     blocks = int(view.tile[-1]) // CHANNEL_BLOCK
     origin = ordered_view_shape(view, 'origin')
     tile = ordered_view_shape(view, 'tile')
-    row_offset = int(row_slice) * int(row_step)
+    row_offset = int(row_base) + int(row_slice) * int(row_step)
     plans = {inner_dim: AxisPlan(CHANNEL_BLOCK, CHANNEL_BLOCK, blocks, int(port) * blocks * CHANNEL_BLOCK)}
-    if row_step:
-        plans[row_dim] = AxisPlan(int(tile[row_dim]), int(tile[row_dim]), 1, row_offset)
+    # The port holds the tile's rows, row after row, from its slice's first; a strided window may end before the
+    # frame's border does.
+    plans[row_dim] = AxisPlan(1, 1, int(tile[row_dim]), row_offset)
     # The frame is the image inside its zero border, so a window starts `origin` before the image.
     starts = {dim: 0 for dim in range(view.rank)}
     starts[inner_dim] = int(port) * blocks * CHANNEL_BLOCK
@@ -154,6 +217,6 @@ def describe_frame_staging(
         order=traversal_dims,
         io_tiling_base='tile',
         logical_origin={dim: starts[dim] - int(origin[dim]) for dim in range(view.rank)},
-        boundary_shape='logical' if access == 'read' else None,
+        boundary_shape='logical' if access == 'read' and not fills_border else None,
         extras=extras,
     )

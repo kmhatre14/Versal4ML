@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from aie4ml.ir import get_backend_context
 
 keras = pytest.importorskip('keras')
 
@@ -61,7 +62,7 @@ def _build_qkeras_mlp(qkeras, input_shape, in_features, hidden1, hidden2, out_fe
     return model
 
 
-def _make_cfg(hls4ml, model, layer_parallelism):
+def _make_cfg(hls4ml, model, layer_parallelism, io_route=None):
     cfg = hls4ml.utils.config_from_keras_model(model, granularity='name')
     cfg.setdefault('LayerName', {})
 
@@ -69,6 +70,8 @@ def _make_cfg(hls4ml, model, layer_parallelism):
         cfg['LayerName'].setdefault(lname, {})
         cfg['LayerName'][lname]['cas_num'] = int(params['cas_num'])
         cfg['LayerName'][lname]['cas_length'] = int(params['cas_length'])
+    for lname, route in (io_route or {}).items():
+        cfg['LayerName'][lname]['io_route'] = route
 
     return cfg
 
@@ -86,7 +89,7 @@ def _make_aie_model(tmp_path, cfg_dict, input_shape):
         bits=cfg_dict['bits'],
     )
 
-    cfg = _make_cfg(hls4ml, qmodel, cfg_dict['layers'])
+    cfg = _make_cfg(hls4ml, qmodel, cfg_dict['layers'], cfg_dict.get('io_route'))
 
     tag = '1d' if len(input_shape) == 1 else f'nd{len(input_shape)}'
     outdir = tmp_path / (f"aie_mlp_b{cfg_dict['bits']}_bs{cfg_dict['batch']}_{_par_summary(cfg_dict['layers'])}_{tag}")
@@ -113,12 +116,14 @@ CFG_LIST = [
             'dense1': {'cas_num': 1, 'cas_length': 4},
             'dense2': {'cas_num': 1, 'cas_length': 1},
         },
+        # through a memory tile that zero-fills each reader's padded rows: both BD pools exactly full
+        'io_route': {'dense0': {'inputs': {'layer2_out': 'memtile'}}},
     },
     {
         'bits': 8,
-        'batch': 10,
+        'batch': 10,  # 10 of 16 rows: each memory tile between the layers zero-fills its readers' padded rows
         'layers': {
-            'dense0': {'cas_num': 2, 'cas_length': 4},
+            'dense0': {'cas_num': 1, 'cas_length': 8},
             'dense1': {'cas_num': 2, 'cas_length': 2},
             'dense2': {'cas_num': 1, 'cas_length': 2},
         },
@@ -228,3 +233,48 @@ def test_aie_compile_x86_sim_nd_input(tmp_path: Path, input_shape):
 # def test_aie_build_and_hw_sim(...):
 #     aie_model.build()
 #
+
+
+@pytest.mark.aie_ir
+def test_a_permute_between_dense_layers_converts(tmp_path):
+    """hls4ml leaves a Keras Permute's data_format unset: its permutation is over the batchless axes, the
+    channels-last order the AIE folds a transpose in."""
+    _np, hls4ml, keras, qkeras = _imports()
+    q8 = qkeras.quantized_bits(8, 0, alpha=1)
+    model = keras.Sequential(
+        [
+            keras.layers.Input((16, 32)),
+            qkeras.QActivation(qkeras.quantized_bits(8, 2), name='in_q'),
+            qkeras.QDense(16, kernel_quantizer=q8, bias_quantizer=q8, name='fc1'),
+            qkeras.QActivation(qkeras.quantized_relu(8), name='relu1'),
+            keras.layers.Permute((2, 1), name='permute'),
+            qkeras.QDense(8, kernel_quantizer=q8, bias_quantizer=q8, name='fc2'),
+        ]
+    )
+    cfg = hls4ml.utils.config_from_keras_model(model, granularity='name')
+    aie_model = hls4ml.converters.convert_from_keras_model(
+        model, hls_config=cfg, output_dir=str(tmp_path), project_name='permute', backend='aie', batch_size=1
+    )
+    fc2 = get_backend_context(aie_model).ir.execution.get('fc2_aie')
+    assert [view.perm for view in fc2.port_views.values() if view.perm is not None] == [(0, 2, 1)]
+
+
+@pytest.mark.aie_ir
+def test_a_conversion_lowers_one_sample_unless_asked_for_more(tmp_path):
+    """Keras tensors carry no batch axis: the conversion's batch_size (default 1) is the leading axis the AIE sees."""
+    _np, hls4ml, keras, qkeras = _imports()
+    q8 = qkeras.quantized_bits(8, 0, alpha=1)
+    model = keras.Sequential(
+        [
+            keras.layers.Input((32,)),
+            qkeras.QActivation(qkeras.quantized_bits(8, 2), name='in_q'),
+            qkeras.QDense(16, kernel_quantizer=q8, bias_quantizer=q8, name='fc'),
+        ]
+    )
+    cfg = hls4ml.utils.config_from_keras_model(model, granularity='name')
+    for batch, asked in ((1, {}), (4, {'batch_size': 4})):
+        aie_model = hls4ml.converters.convert_from_keras_model(
+            model, hls_config=cfg, output_dir=str(tmp_path / str(batch)), project_name='b', backend='aie', **asked
+        )
+        logical = get_backend_context(aie_model).ir.logical
+        assert logical.tensors[logical.input_tensor_names[0]].shape == (batch, 32)

@@ -22,14 +22,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # Itanium mangling prefixes each identifier with its length (_ZN12dense_singleI... ->
 # 12 chars of 'dense_single'), which is how the class name is recovered from the symbol.
-_KERNEL_RE = re.compile(r'run _ZN(\d+)([A-Za-z_][A-Za-z0-9_]*)')
+_KERNEL_RE = re.compile(r' _ZN(\d+)([A-Za-z_][A-Za-z0-9_]*)')  # a kernel class's member function
 _TILE_RE = re.compile(r'array\.tile_(\d+)_(\d+)')  # a profile's tile, by absolute array row
 _PLIO_RE = re.compile(r'\|\s*(?:plio)?\s*\|?\s*(PLIO_\w+)\s*\|\s*(IN|OUT)\s*\|\s*([\d.]+)')
 _CORE_RE = re.compile(r'^Core (\S+)', re.M)
@@ -373,22 +375,21 @@ def _kernel_cycles(project: Path, vitis: Dict[str, Any]) -> List[Dict[str, Any]]
     rows = []
     for path in sorted(project.glob('aiesimulator_output/profile_funct_*.txt')):
         text = path.read_text(errors='ignore')
-        run = next((ln for ln in text.splitlines() if 'run _ZN' in ln), None)
         named = _TILE_RE.search(text)
-        if run is None or named is None:
-            continue
-        fields = run.split()
-        try:
-            calls, total = int(fields[0]), int(fields[6])
-        except (IndexError, ValueError):
-            continue
-        match = _KERNEL_RE.search(run)
-        kernel = match.group(2)[: int(match.group(1))] if match else '?'
         # Columns come in two groups of six: the function alone, then the function with its
         # callees. A kernel that moves its data through helper functions does that work too, so
         # the second group is the kernel's cost -- reading the first would charge its callees to
-        # nobody and leave the difference looking like time blocked on a port.
-        busy = fields[7].rstrip('%') if len(fields) > 7 else ''
+        # nobody and leave the difference looking like time blocked on a port. The kernel is its
+        # class's costliest member function: `run`, or what the compiler left of it once inlined.
+        members = []
+        for line in text.split('Cycle count details', 1)[0].splitlines():
+            fields, match = line.split(), _KERNEL_RE.search(line)
+            if match and len(fields) > 7 and fields[0].isdigit() and fields[6].isdigit():
+                members.append((int(fields[6]), int(fields[0]), fields[7].rstrip('%'), match))
+        if not members or named is None:
+            continue
+        total, calls, busy, match = max(members, key=lambda member: member[0])
+        kernel = match.group(2)[: int(match.group(1))]
         tile = f'{named.group(1)}_{int(named.group(2)) - int(row_start)}'
         rows.append(
             {
@@ -602,6 +603,13 @@ def report(model_or_path) -> 'Report':
     return collect_report(model_or_path)
 
 
+def layout(model_or_path):
+    """Load the emitted physical layout without compiling or profiling the project."""
+    from .report_layout import load_layout
+
+    return load_layout(_project_dir(model_or_path))
+
+
 def collect_report(model_or_path) -> 'Report':
     """Gather every available metric for a built AIE project."""
     project = _project_dir(model_or_path)
@@ -668,6 +676,11 @@ def collect_report(model_or_path) -> 'Report':
     missing = []
     if not kernels:
         missing.append("per-kernel cycles: run 'make profile' (plain 'make aiesim' does not profile)")
+    elif unprofiled := sorted({e['node'] for e in doc.get('execution', [])} - {k.get('op') for k in kernels}):
+        missing.append(
+            f'per-kernel cycles of {", ".join(unprofiled)}: aiesim left no profile of their cores, so the '
+            'critical path and the compute / data-movement split leave them out'
+        )
     if not report['throughput_plio']:
         missing.append("PLIO throughput: run 'make aiesim' or 'make profile'")
     if not report['memory']:
@@ -703,11 +716,9 @@ def format_report(report: Dict[str, Any]) -> str:
     add(f'  AIE clock: {clock} GHz' if clock else '  AIE clock: unknown (cycles omitted)')
     chosen = report.get('optimizer')
     if chosen:
-        work = chosen.get('work_per_tile')
         add(
             f'  Design search ({chosen["mode"]}): {chosen["tiles"]} tiles of {chosen["max_tiles"]}, '
             f'{chosen["memtile_legs"]} legs through a memory tile'
-            + (f', busiest tile {work:,} MACs (proxy)' if work is not None else '')
         )
 
     latency = (report.get('latency') or {}).get('global') or {}
@@ -797,8 +808,26 @@ def format_report(report: Dict[str, Any]) -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('project', type=Path, help='AIE project directory (the output_dir used to build it)')
-    parser.add_argument('--json', action='store_true', help='emit the raw report as JSON')
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--json', action='store_true', help='emit the raw report as JSON')
+    output.add_argument('--layout', action='store_true', help='show the emitted AIE placement and graph connections')
+    output.add_argument('--layout-svg', type=Path, metavar='FILE', help='write the emitted AIE layout as SVG')
     args = parser.parse_args(argv)
+    if args.layout or args.layout_svg is not None:
+        from .report_layout import format_svg_layout, format_terminal_layout, load_layout
+
+        try:
+            physical = load_layout(args.project)
+            if args.layout:
+                color = sys.stdout.isatty() and 'NO_COLOR' not in os.environ
+                print(format_terminal_layout(physical, shutil.get_terminal_size((120, 24)).columns, color=color))
+            else:
+                args.layout_svg.write_text(format_svg_layout(physical))
+                print(args.layout_svg)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        return 0
     try:
         collected = report(args.project)
     except FileNotFoundError as exc:

@@ -114,6 +114,16 @@ class TensorView:
         return int(math.prod(self.tile[:-1])) if self.rank >= 2 else 1
 
     @property
+    def logical_inner(self) -> int:
+        """The tensor's unpadded inner-dim extent."""
+        return int(_logical_to_view(self.logical, self.perm)[-1])
+
+    @property
+    def logical_outer(self) -> int:
+        """The tensor's unpadded outer-dim extent."""
+        return int(_logical_to_view(self.logical, self.perm)[-2]) if self.rank >= 2 else 1
+
+    @property
     def tile_raw_inner(self) -> int:
         """Per-port unaligned tile extent along the inner dim."""
         return int(self.tile_raw[-1])
@@ -326,7 +336,6 @@ def build_staging_descriptor(
     order: Sequence[int],
     io_tiling_base: str = 'logical',
     io_tiling_overrides: Mapping[int, int] | None = None,
-    buf_dims: Sequence[int] | None = None,
     boundary_shape: str | None = None,
     io_boundary_shape: str | None = 'logical',
     slice_dim: int | None = None,
@@ -340,7 +349,7 @@ def build_staging_descriptor(
     order (axes absent from `plans` stream the whole extent, chunk 1). `io_tiling_base`
     seeds io_tiling_dimension; `io_tiling_overrides` set per-axis raw extents.
     """
-    buffer_dimension = ordered_view_shape(view, 'full') if buf_dims is None else [int(x) for x in buf_dims]
+    buffer_dimension = ordered_view_shape(view, 'full')
     inner_dim, outer_dim, _ = canonical_buffer_axes(view)
 
     io_tiling_dimension = ordered_view_shape(view, io_tiling_base)
@@ -376,7 +385,7 @@ def build_staging_descriptor(
     )
 
 
-def describe_partition_staging(view, port: int, access: str, contract: str, buf_dims=None):
+def describe_partition_staging(view, port: int, access: str, contract: str):
     """Partition pattern: split one axis across ports, stream the rest. Shared by
     row-wise/reduction ops. `contract` picks the partitioned axis:
     'inner' the kernel axis,'outer' the work axis.
@@ -432,7 +441,6 @@ def describe_partition_staging(view, port: int, access: str, contract: str, buf_
         io_tiling_base='tile_raw',
         slice_dim=partition_dim,
         logical_origin={partition_dim: int(port) * int(part_raw)},
-        buf_dims=buf_dims,
         boundary_shape='logical' if access == 'read' else None,
     )
 
@@ -523,37 +531,4 @@ def build_tensor_view(
         tile_raw=tuple(tile_raw),
         perm=None if layout.get('perm') is None else tuple(int(x) for x in layout['perm']),
         microtile=microtile,
-    )
-
-
-def build_tensor_view_from_staging(node, tensor, direction: str, desc: Mapping[str, Any]) -> TensorView:
-    """Build a TensorView whose per-port tile matches an inherited staging descriptor.
-
-    `desc` is BUFFER-order data, so it only decodes against a tensor of that same buffer
-    order. Share geometry across a transpose by decoding once and rebuilding the rest with
-    `build_io_views`.
-    """
-
-    from .io import view_layout
-
-    logical = tuple(int(x) for x in tensor.shape)
-    buffer_logical = tuple(reversed(desc['buffer_dimension']))
-    if len(buffer_logical) != len(logical) or any(b < s for b, s in zip(buffer_logical, logical)):
-        raise ValueError(
-            f'{node.name}: staging descriptor {buffer_logical} does not describe {tensor.name!r} '
-            f'{logical} -- it belongs to a tensor with a different buffer order.'
-        )
-    layout = view_layout(node, tensor, direction)
-    perm = None if layout.get('perm') is None else tuple(int(x) for x in layout['perm'])
-    # BUFFER order is LOGICAL reversed; undo it, then relabel LOGICAL -> VIEW.
-    full = _logical_to_view(tuple(reversed(desc['buffer_dimension'])), perm)
-    tile = _logical_to_view(tuple(reversed(staging_tile_shape(desc))), perm)
-
-    return TensorView(
-        logical=logical,
-        full=full,
-        tile=tile,
-        tile_raw=tile,
-        perm=perm,
-        microtile=microtile_from_staging(desc),
     )

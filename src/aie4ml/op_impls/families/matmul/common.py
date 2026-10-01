@@ -5,6 +5,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 from ....aie_types import FLOAT_FORMATS, FloatIntent
+from ....errors import ConfigRefused
 from ....ir.graph import STAGING_CONTRACTS, input_tensor_for_role
 from ....quant_utils import apply_rounding, dtype_for_precision, handle_overflow
 from ...utils import (
@@ -45,6 +46,24 @@ MICROTILE_OPTIONS: Dict[str, Dict[Tuple[str, str], List[Tuple[int, int, int]]]] 
         ('fp8_e4m3', 'fp8_e4m3'): [(8, 8, 8)],
     },
 }
+
+# Generations whose cores transpose an mmul operand in vector registers. AIE1's AIE API has no vector transpose for
+# 8- and 16-bit types, and its scalar fallback is far slower (a 16x16x16 int8 Dense reading its input transposed:
+# 3992 cc a call against 944), so there a transposed operand is refused: transposing it in the PL is future work.
+REGISTER_TRANSPOSE = frozenset({'AIE-ML', 'AIE-MLV2'})
+
+
+def check_register_transpose(node, io_views, device) -> None:
+    """Refuse an operand read transposed on a generation that cannot transpose it at vector speed."""
+    if select_generation_key(device.generation) in REGISTER_TRANSPOSE:
+        return
+    for role in ('lhs', 'rhs'):
+        tensor = input_tensor_for_role(node, role)
+        if tensor.name in io_views and io_views[tensor.name].is_transposed:
+            raise ConfigRefused(
+                f'{node.name}: reads {tensor.name!r} transposed, which {device.generation} cores cannot do at vector '
+                'speed; transpose it before the AIE.'
+            )
 
 
 def select_generation_key(generation: str) -> str:
@@ -92,13 +111,25 @@ def requested_contract(node, directives) -> str:
     return contract
 
 
-def describe_inner_lhs_staging(view: TensorView, port: int, buf_dims=None):
+def _slice(extent: int, size: int, share: int, index: int) -> Tuple[int, int]:
+    """Where slice `index` of a partitioned axis starts in the tensor, and the extent its port moves from there.
+
+    The ports cut the axis, padded as a whole, into slices of `size`, as the weights and bias are packed: a slice
+    starts where its buffer does, and only the last ones reach past the tensor. A port moves the tensor's elements
+    from its start -- at most a slice, and at least its `share`, the word-aligned extent transfers are sized by.
+    """
+    start = int(index) * int(size)
+    return start, min(int(size), max(int(share), int(extent) - start))
+
+
+def describe_inner_lhs_staging(view: TensorView, port: int):
     """LHS staging for the 'inner' contract: the port selects a K-chain; the rows stay whole."""
     microtile_m = int(view.microtile.outer)
     microtile_k = int(view.microtile.inner)
     in_slice = view.tile_inner
     outer_slice = view.tile_outer
     inner_dim, outer_dim, traversal_dims = canonical_buffer_axes(view)
+    k_start, k_held = _slice(view.logical_inner, in_slice, view.tile_raw_inner, port)
     return build_staging_descriptor(
         view,
         access='read',
@@ -107,20 +138,20 @@ def describe_inner_lhs_staging(view: TensorView, port: int, buf_dims=None):
             outer_dim: AxisPlan(microtile_m, microtile_m, outer_slice // microtile_m),
         },
         order=traversal_dims,
-        logical_origin={inner_dim: int(port) * view.tile_raw_inner},
-        io_tiling_overrides={inner_dim: view.tile_raw_inner},
-        buf_dims=buf_dims,
+        logical_origin={inner_dim: k_start},
+        io_tiling_overrides={inner_dim: k_held},
         boundary_shape='logical',
     )
 
 
-def describe_inner_output_staging(view: TensorView, port: int, buf_dims=None):
+def describe_inner_output_staging(view: TensorView, port: int):
     """Output staging for the 'inner' contract: the port selects an N-slice; the rows stay whole."""
     microtile_m = int(view.microtile.outer)
     microtile_n = int(view.microtile.inner)
     out_slice = view.tile_inner
     outer_slice = view.tile_outer
     inner_dim, outer_dim, traversal_dims = canonical_buffer_axes(view)
+    n_start, n_held = _slice(view.logical_inner, out_slice, view.tile_raw_inner, port)
     return build_staging_descriptor(
         view,
         access='write',
@@ -129,13 +160,12 @@ def describe_inner_output_staging(view: TensorView, port: int, buf_dims=None):
             outer_dim: AxisPlan(microtile_m, microtile_m, outer_slice // microtile_m),
         },
         order=traversal_dims,
-        logical_origin={inner_dim: int(port) * view.tile_raw_inner},
-        io_tiling_overrides={inner_dim: view.tile_raw_inner},
-        buf_dims=buf_dims,
+        logical_origin={inner_dim: n_start},
+        io_tiling_overrides={inner_dim: n_held},
     )
 
 
-def describe_outer_lhs_staging(view: TensorView, parallelism, port: int, buf_dims=None):
+def describe_outer_lhs_staging(view: TensorView, parallelism, port: int):
     """LHS staging for the 'outer' contract: the port selects a (row-group, K-chain) tile."""
     microtile_m = int(view.microtile.outer)
     microtile_k = int(view.microtile.inner)
@@ -146,6 +176,8 @@ def describe_outer_lhs_staging(view: TensorView, parallelism, port: int, buf_dim
     cas_length = max(1, int(parallelism.cas_length))
     row_group = int(port) // cas_length
     k_chain = int(port) % cas_length
+    k_start, k_held = _slice(view.logical_inner, in_slice, view.tile_raw_inner, k_chain)
+    row_start, rows_held = _slice(view.logical_outer, outer_slice, view.tile_raw_outer, row_group)
 
     return build_staging_descriptor(
         view,
@@ -154,25 +186,22 @@ def describe_outer_lhs_staging(view: TensorView, parallelism, port: int, buf_dim
             inner_dim: AxisPlan(microtile_k, microtile_k, in_slice // microtile_k, k_chain * in_slice),
             outer_dim: AxisPlan(microtile_m, microtile_m, outer_slice // microtile_m, row_group * outer_slice),
         },
-        logical_origin={
-            inner_dim: int(k_chain) * view.tile_raw_inner,
-            outer_dim: int(row_group) * view.tile_raw_outer,
-        },
+        logical_origin={inner_dim: k_start, outer_dim: row_start},
         order=traversal_dims,
-        io_tiling_overrides={inner_dim: view.tile_raw_inner, outer_dim: view.tile_raw_outer},
-        buf_dims=buf_dims,
+        io_tiling_overrides={inner_dim: k_held, outer_dim: rows_held},
         slice_dim=outer_dim,
         boundary_shape='logical',
     )
 
 
-def describe_outer_output_staging(view: TensorView, port: int, buf_dims=None):
+def describe_outer_output_staging(view: TensorView, port: int):
     """Output staging for the 'outer' contract: the port selects a row-group; N stays whole."""
     microtile_m = int(view.microtile.outer)
     microtile_n = int(view.microtile.inner)
     out_slice = view.tile_inner
     outer_slice = view.tile_outer
     inner_dim, outer_dim, traversal_dims = canonical_buffer_axes(view)
+    row_start, rows_held = _slice(view.logical_outer, outer_slice, view.tile_raw_outer, port)
     return build_staging_descriptor(
         view,
         access='write',
@@ -180,17 +209,14 @@ def describe_outer_output_staging(view: TensorView, port: int, buf_dims=None):
             inner_dim: AxisPlan(microtile_n, microtile_n, out_slice // microtile_n),
             outer_dim: AxisPlan(microtile_m, microtile_m, outer_slice // microtile_m, int(port) * outer_slice),
         },
-        logical_origin={outer_dim: int(port) * view.tile_raw_outer},
+        logical_origin={outer_dim: row_start},
         order=traversal_dims,
-        io_tiling_overrides={inner_dim: view.tile_raw_inner, outer_dim: view.tile_raw_outer},
-        buf_dims=buf_dims,
+        io_tiling_overrides={inner_dim: view.tile_raw_inner, outer_dim: rows_held},
         slice_dim=outer_dim,
     )
 
 
-def describe_stream_staging(
-    view: TensorView, port: int, access: str, contract: str, cas_length: int = 1, buf_dims=None
-):
+def describe_stream_staging(view: TensorView, port: int, access: str, contract: str, cas_length: int = 1):
     """Staging of one stream port: the whole padded per-port tile, row by row.
 
     A stream has no DMA to re-tile or de-pad, so this is exactly the element sequence the
@@ -212,30 +238,32 @@ def describe_stream_staging(
     plans = {dim: AxisPlan(int(full[dim]), int(full[dim]), 1) for dim in traversal_dims}
     plans[inner_dim] = AxisPlan(in_slice, in_slice, 1, k_chain * in_slice)
     plans[outer_dim] = AxisPlan(outer_slice, outer_slice, 1, row_group * outer_slice)
-    origin = {inner_dim: int(k_chain) * view.tile_raw_inner, outer_dim: int(row_group) * view.tile_raw_outer}
+    k_start, k_held = _slice(view.logical_inner, in_slice, view.tile_raw_inner, k_chain)
+    row_start, rows_held = _slice(view.logical_outer, outer_slice, view.tile_raw_outer, row_group)
     return build_staging_descriptor(
         view,
         access=access,
         plans=plans,
         order=traversal_dims,
-        logical_origin=origin,
-        io_tiling_overrides={inner_dim: view.tile_raw_inner, outer_dim: view.tile_raw_outer},
-        buf_dims=buf_dims,
+        logical_origin={inner_dim: k_start, outer_dim: row_start},
+        io_tiling_overrides={inner_dim: k_held, outer_dim: rows_held},
         slice_dim=outer_dim if contract == 'outer' else inner_dim,
         boundary_shape='logical' if access == 'read' else None,
         extras={'storage_layout': STORAGE_LAYOUT_LINEAR},
     )
 
 
-def describe_outer_rhs_staging(view: TensorView, parallelism, port: int, buf_dims=None):
-    """RHS staging for the 'outer' contract: the port selects a K-chain; every row group shares it."""
+def describe_outer_rhs_staging(view: TensorView, parallelism, port: int):
+    """RHS staging for the 'outer' contract: the port selects a K-chain; every row group shares it. Its blocks are in
+    the tensor's own order, transposed or not: the kernel transposes a transposed one in registers."""
     microtile_k = int(view.microtile.outer)
     microtile_n = int(view.microtile.inner)
     k_slice = view.tile_outer
     n_slice = view.tile_inner
-    inner_dim, outer_dim, traversal_dims = canonical_buffer_axes(view)
+    inner_dim, outer_dim, _ = canonical_buffer_axes(view)
 
     k_chain = int(port) % max(1, int(parallelism.cas_length))
+    k_start, k_held = _slice(view.logical_outer, k_slice, view.tile_raw_outer, k_chain)
 
     return build_staging_descriptor(
         view,
@@ -244,30 +272,27 @@ def describe_outer_rhs_staging(view: TensorView, parallelism, port: int, buf_dim
             inner_dim: AxisPlan(microtile_n, microtile_n, max(1, n_slice // microtile_n)),
             outer_dim: AxisPlan(microtile_k, microtile_k, max(1, k_slice // microtile_k), k_chain * k_slice),
         },
-        logical_origin={outer_dim: int(k_chain) * view.tile_raw_outer},
-        order=traversal_dims,
-        io_tiling_overrides={inner_dim: view.tile_raw_inner, outer_dim: view.tile_raw_outer},
-        buf_dims=buf_dims,
+        logical_origin={outer_dim: k_start},
+        order=list(range(view.rank)),
+        io_tiling_overrides={inner_dim: view.tile_raw_inner, outer_dim: k_held},
         boundary_shape='logical',
-        extras={
-            'packing': 'mmul_rhs',
-            'packing_microtile_k': microtile_k,
-            'packing_microtile_n': microtile_n,
-        },
     )
 
 
-def describe_inner_rhs_staging(view: TensorView, parallelism, port: int, buf_dims=None):
-    """RHS staging for the 'inner' contract: the port selects an (N-slice, K-chain) tile."""
+def describe_inner_rhs_staging(view: TensorView, parallelism, port: int):
+    """RHS staging for the 'inner' contract: the port selects an (N-slice, K-chain) tile, its blocks in the tensor's
+    own order, transposed or not: the kernel transposes a transposed one in registers."""
     microtile_k = int(view.microtile.outer)
     microtile_n = int(view.microtile.inner)
     # The rhs view encodes both K and N slices: outer dim = K, inner dim = N.
     k_slice = view.tile_outer
     n_slice = view.tile_inner
-    inner_dim, outer_dim, traversal_dims = canonical_buffer_axes(view)
+    inner_dim, outer_dim, _ = canonical_buffer_axes(view)
 
     row = int(port) // int(parallelism.cas_length)
     col = int(port) % int(parallelism.cas_length)
+    n_start, n_held = _slice(view.logical_inner, n_slice, view.tile_raw_inner, row)
+    k_start, k_held = _slice(view.logical_outer, k_slice, view.tile_raw_outer, col)
 
     return build_staging_descriptor(
         view,
@@ -276,19 +301,10 @@ def describe_inner_rhs_staging(view: TensorView, parallelism, port: int, buf_dim
             inner_dim: AxisPlan(microtile_n, microtile_n, max(1, n_slice // microtile_n), row * n_slice),
             outer_dim: AxisPlan(microtile_k, microtile_k, max(1, k_slice // microtile_k), col * k_slice),
         },
-        logical_origin={
-            inner_dim: int(row) * view.tile_raw_inner,
-            outer_dim: int(col) * view.tile_raw_outer,
-        },
-        order=traversal_dims,
-        io_tiling_overrides={inner_dim: view.tile_raw_inner, outer_dim: view.tile_raw_outer},
-        buf_dims=buf_dims,
+        logical_origin={inner_dim: n_start, outer_dim: k_start},
+        order=list(range(view.rank)),
+        io_tiling_overrides={inner_dim: n_held, outer_dim: k_held},
         boundary_shape='logical',
-        extras={
-            'packing': 'mmul_rhs',
-            'packing_microtile_k': microtile_k,
-            'packing_microtile_n': microtile_n,
-        },
     )
 
 
@@ -357,8 +373,7 @@ def quantize_to_int(
     """Quantize float weight/bias data to fixed-point integers for mmul kernels."""
     if array is None:
         return None
-    scale = 1 << frac_bits if frac_bits > 0 else 1
-    scaled = np.asarray(array, dtype=np.float64) * scale
+    scaled = np.ldexp(np.asarray(array, dtype=np.float64), int(frac_bits))
     rounded = apply_rounding(scaled, rounding_mode)
     integers = rounded.astype(np.int64)
     processed = handle_overflow(integers, target_bits, signed, saturation_mode)

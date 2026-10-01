@@ -10,7 +10,6 @@ from .tensor_view import (
     TensorView,
     build_staging_descriptor,
     build_tensor_view,
-    build_tensor_view_from_staging,
     canonical_buffer_axes,
     describe_partition_staging,
     make_staging_descriptor,
@@ -27,7 +26,7 @@ from .tiling import (
     layout_variant_matches,
     parse_directives,
     requested_layout,
-    requested_port_kind,
+    requested_port_kinds,
 )
 
 __all__ = [
@@ -46,7 +45,6 @@ __all__ = [
     'build_io_views',
     'build_staging_descriptor',
     'build_tensor_view',
-    'build_tensor_view_from_staging',
     'canonical_buffer_axes',
     'ceildiv',
     'describe_partition_staging',
@@ -60,6 +58,6 @@ __all__ = [
     'parse_directives',
     'require_power_of_two',
     'requested_layout',
-    'requested_port_kind',
+    'requested_port_kinds',
     'staging_tile_shape',
 ]
