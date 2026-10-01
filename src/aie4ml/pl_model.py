@@ -164,7 +164,7 @@ def pl_system_context(ctx, hls_model) -> Dict[str, Any]:
 
     cfg = ctx.aie_config
     in_var, out_var = hls_model.get_input_variables()[0], hls_model.get_output_variables()[0]
-    batch = int(cfg['BatchSize'])  # rows per iteration, as in the AIE flow
+    batch = int(ctx.source_model.config.get_config_value('BatchSize'))  # rows per iteration, as in the AIE flow
     n_in, in_bits, in_row_beats, in_pad_beats, in_bytes = _tensor_io(in_var, batch)
     n_out, out_bits, out_row_beats, out_pad_beats, out_bytes = _tensor_io(out_var, batch)
     timing = bool(cfg.get('EnablePLTiming', True))

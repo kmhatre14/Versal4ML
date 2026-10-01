@@ -235,7 +235,7 @@ class DecomposeMlpRows(AIEPass):
         return tv
 
     def _make_row_slice(self, graph, name, source: TensorVar, start: int, extent: int, axis: int) -> TensorVar:
-        node = OpNode(name=f'{name}_aie', op_type='slice', dialect=self._dialect(graph))
+        node = OpNode(name=f'{name}_aie', op_type='slice')
         out_shape = list(source.shape)
         out_shape[axis] = extent
         node.metadata.update({
@@ -257,7 +257,7 @@ class DecomposeMlpRows(AIEPass):
         # writers), same mechanism as the attention head concat. Legal here because
         # the region ends at the residual add and the concat feeds a LayerNorm, whose
         # finer row-ports each fall inside one coarser row-group slice.
-        node = OpNode(name=f'{name}_aie', op_type='concat', dialect=self._dialect(graph))
+        node = OpNode(name=f'{name}_aie', op_type='concat')
         node.metadata.update({
             'axis': int(axis),
             'concat_axis': int(axis),
@@ -280,7 +280,7 @@ class DecomposeMlpRows(AIEPass):
         activations are the per-group sliced/cloned versions). The output keeps the
         original shape except the token (M) axis becomes m_slice.
         """
-        clone = OpNode(name=f'{node.name}{suffix}', op_type=node.op_type, dialect=node.dialect)
+        clone = OpNode(name=f'{node.name}{suffix}', op_type=node.op_type)
         clone.metadata.update(dict(node.metadata))
         clone.directives.update({k: dict(v) if isinstance(v, dict) else v for k, v in (node.directives or {}).items()})
         for trait in node.traits.values():
@@ -338,10 +338,3 @@ class DecomposeMlpRows(AIEPass):
                 break
             pending = next_pending
         graph.nodes[:] = order
-
-    @staticmethod
-    def _dialect(graph):
-        for node in graph.nodes:
-            if node.dialect:
-                return node.dialect
-        return None

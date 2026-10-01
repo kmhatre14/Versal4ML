@@ -106,7 +106,7 @@ class AIEProjectEmitter:
             self._render_template(env, kernel['cfg_template'], output_dir / 'pl' / f'{name}.cfg', kernel_ctx)
         self._render_template(env, 'system.cfg.jinja', output_dir / 'system.cfg', system_io)
         self._render_template(env, 'host/host.cpp.jinja', output_dir / 'host' / 'host.cpp', system_io)
-        self._render_template(env, 'host/data.h.jinja', output_dir / 'host' / 'data.h', pl_host_data_context(hls_model, int(ctx.aie_config['BatchSize'])))
+        self._render_template(env, 'host/data.h.jinja', output_dir / 'host' / 'data.h', pl_host_data_context(hls_model, int(ctx.source_model.config.get_config_value('BatchSize'))))
         context = {
             'project_name': ctx.project_config.project_name, 'platform': ctx.device.platform,
             'stamp': ctx.project_config.stamp, 'is_hardware': True, 'pl_only': True, 'pl_plan': system_io['pl_plan'],

@@ -261,7 +261,6 @@ class AIEBackend(Backend):
                 'PLClockFreqMHz': pl_freq,
                 **({'PLComputeClockFreqMHz': float(pl_compute_clock_freq_mhz)}
                    if pl_compute_clock_freq_mhz is not None else {}),
-                'BatchSize': batch_size,
                 'Iterations': iterations,
                 'Target': target,
                 'PLMemory': pl_memory,

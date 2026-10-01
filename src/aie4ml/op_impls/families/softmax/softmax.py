@@ -70,7 +70,7 @@ class _SoftmaxVariantBase(OpImplVariant):
     graph_name = 'softmax_hccs_graph'
     param_template = 'softmax'
     plevel = 10
-    supported_directives: ClassVar[frozenset] = frozenset({'approximation', 'layout', 'parallelism'})
+    supported_directives: ClassVar[frozenset] = frozenset({'approximation', 'layout', 'parallelism', 'cols_valid'})  # cols_valid: key-padding mask (resolve() below)
 
     def matches(self, node: OpNode, device, _directives) -> bool:
         if not layout_variant_matches(node, self.layout_name):

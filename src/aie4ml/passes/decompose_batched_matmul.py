@@ -241,7 +241,7 @@ class DecomposeBatchedMatmul(AIEPass):
         return tv
 
     def _make_slice(self, graph, name, source: TensorVar, start: int, extent: int, axis: int | None = None) -> TensorVar:
-        node = OpNode(name=f'{name}_aie', op_type='slice', dialect=self._dialect(graph))
+        node = OpNode(name=f'{name}_aie', op_type='slice')
         if axis is None:
             axis = len(source.shape) - 1  # last (feature) axis
         axis = int(axis) % len(source.shape)
@@ -266,7 +266,7 @@ class DecomposeBatchedMatmul(AIEPass):
         perm = list(range(rank))
         perm[-2], perm[-1] = perm[-1], perm[-2]
         out_shape = [source.shape[p] for p in perm]
-        node = OpNode(name=f'{name}_aie', op_type='transpose', dialect=self._dialect(graph))
+        node = OpNode(name=f'{name}_aie', op_type='transpose')
         node.metadata.update({
             'perm': perm,
             'data_format': 'channels_last',
@@ -282,7 +282,7 @@ class DecomposeBatchedMatmul(AIEPass):
         return out
 
     def _make_matmul(self, graph, name, lhs, rhs, out_shape, out_precision, scale, directives=None) -> TensorVar:
-        node = OpNode(name=f'{name}_aie', op_type='matmul', dialect=self._dialect(graph))
+        node = OpNode(name=f'{name}_aie', op_type='matmul')
         node.metadata.update({
             'layer_class': 'MatMul',
             'use_bias': False,
@@ -306,7 +306,7 @@ class DecomposeBatchedMatmul(AIEPass):
 
     def _make_softmax(self, graph, name, source, axis, out_precision, directives=None,
                       source_layer=None) -> TensorVar:
-        node = OpNode(name=f'{name}_aie', op_type='softmax', dialect=self._dialect(graph))
+        node = OpNode(name=f'{name}_aie', op_type='softmax')
         node.metadata.update({
             'softmax_axis': int(axis),
             'layer_class': 'Softmax',
@@ -329,7 +329,7 @@ class DecomposeBatchedMatmul(AIEPass):
         # realized as staggered shared-buffer writers by the transport collector.
         # Intentionally NOT tagged layer_class='Concatenate' so the legacy
         # MaterializeConcatBuffers (concat_resolved) path skips it.
-        node = OpNode(name=f'{name}_aie', op_type='concat', dialect=self._dialect(graph))
+        node = OpNode(name=f'{name}_aie', op_type='concat')
         if axis is None:
             axis = len(out_shape) - 1
         axis = int(axis) % len(out_shape)
@@ -366,13 +366,6 @@ class DecomposeBatchedMatmul(AIEPass):
         s[-2] = outer
         s[-1] = inner
         return tuple(int(x) for x in s)
-
-    @staticmethod
-    def _dialect(graph):
-        for node in graph.nodes:
-            if node.dialect:
-                return node.dialect
-        return ''
 
     def _purge(self, graph, dead: dict) -> None:
         dead_ids = set(dead.keys())
