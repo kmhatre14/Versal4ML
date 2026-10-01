@@ -38,6 +38,8 @@ class LowerToAieIr(ModelOptimizerPass):
         # Retain the hls4ml ModelGraph so the PL-offload path can slice marked layers back out and
         # re-invoke hls4ml on the sub-graph to generate the PL kernel (pl_hls4ml.py).
         ctx.source_model = model
+        if str(ctx.aie_config.get('Target', 'aie')).lower() == 'pl':
+            return False  # target='pl': the writer converts the whole model for the PL; no AIE IR
 
         graph: LogicalIR = ctx.ir.logical
         layers = list(model.get_layers())

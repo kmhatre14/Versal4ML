@@ -1,0 +1,157 @@
+/*
+Copyright (C) 2026, Advent lab
+
+{{ kernel_name }} -- AUTO-GENERATED PL kernel running the WHOLE model (target='pl').
+Design: {{ project_name }}.
+
+The model body is the hls4ml-generated top {{ hls_top }}() in pl/{{ hls_proj }}/ (io_parallel, all
+parameters baked in); it processes ONE row (sample). One kernel iteration = BATCH = {{ batch }} rows, the same
+unit as an AIE-flow iteration, so the host's per-iteration numbers compare directly.
+
+Per iteration a DATAFLOW region runs  read rows | compute rows | write rows  concurrently:
+  * read    : unpack each input row ({{ n_in }} x {{ in_bits }}-bit) from {{ in_beats }} AXIS beats; skip {{ in_pad_beats }} trailing pad beat(s)
+  * compute : call the top once per row; the row loop is a loop DATAFLOW, so consecutive rows
+              overlap inside the top (limited by the top's interval, i.e. its slowest layer)
+  * write   : pack each output row ({{ n_out }} x {{ out_bits }}-bit) into {{ out_beats }} beats; emit {{ out_pad_beats }} zero pad beat(s)
+Rows start on beat boundaries; the pad beats complete the iteration's last 512-bit DDR word.
+*/
+
+#include <ap_int.h>
+#include <hls_stream.h>
+#include <ap_axi_sdata.h>
+
+#include "{{ hls_proj }}/firmware/defines.h"
+#include "{{ hls_proj }}/firmware/{{ hls_top }}.h"
+
+static const int BATCH         = {{ batch }};
+static const int N_IN          = {{ n_in }};
+static const int N_OUT         = {{ n_out }};
+static const int IN_BITS       = {{ in_bits }};
+static const int OUT_BITS      = {{ out_bits }};
+static const int IN_LANES      = 128 / IN_BITS;
+static const int OUT_LANES     = 128 / OUT_BITS;
+static const int IN_BEATS      = {{ in_beats }};
+static const int OUT_BEATS     = {{ out_beats }};
+static const int IN_PAD_BEATS  = {{ in_pad_beats }};
+static const int OUT_PAD_BEATS = {{ out_pad_beats }};
+
+struct {{ kernel_name }}_row_in  { input_t  v[N_IN]; };
+struct {{ kernel_name }}_row_out { result_t v[N_OUT]; };
+
+static void {{ kernel_name }}_read(hls::stream<ap_axis<128, 0, 0, 0>>& in,
+                                   hls::stream<{{ kernel_name }}_row_in>& rows) {
+    for (int r = 0; r < BATCH; r++) {
+        {{ kernel_name }}_row_in x;
+        for (int b = 0; b < IN_BEATS; b++) {
+        #pragma HLS PIPELINE II=1
+            ap_axis<128, 0, 0, 0> beat = in.read();
+            for (int l = 0; l < IN_LANES; l++) {
+            #pragma HLS UNROLL
+                int i = b * IN_LANES + l;
+                if (i < N_IN) {
+                    x.v[i].range(IN_BITS - 1, 0) = beat.data.range(l * IN_BITS + IN_BITS - 1, l * IN_BITS);
+                }
+            }
+        }
+        rows.write(x);
+    }
+    for (int b = 0; b < IN_PAD_BEATS; b++) {
+    #pragma HLS PIPELINE II=1
+        in.read();
+    }
+}
+
+static void {{ kernel_name }}_unpack(hls::stream<{{ kernel_name }}_row_in>& rows_in, input_t data[N_IN]) {
+    {{ kernel_name }}_row_in x = rows_in.read();
+    for (int i = 0; i < N_IN; i++) {
+    #pragma HLS UNROLL
+        data[i] = x.v[i];
+    }
+}
+
+static void {{ kernel_name }}_pack(result_t res[N_OUT], hls::stream<{{ kernel_name }}_row_out>& rows_out) {
+    {{ kernel_name }}_row_out y;
+    for (int i = 0; i < N_OUT; i++) {
+    #pragma HLS UNROLL
+        y.v[i] = res[i];
+    }
+    rows_out.write(y);
+}
+
+// Row loop with DATAFLOW in its body (loop dataflow): unpack | top | pack of successive rows overlap,
+// so a new row enters every ~interval of the hls4ml top (its slowest layer), not every full latency.
+// (A PIPELINE pragma cannot be used here: the hls4ml top is itself a DATAFLOW region.)
+static void {{ kernel_name }}_compute(hls::stream<{{ kernel_name }}_row_in>& rows_in,
+                                      hls::stream<{{ kernel_name }}_row_out>& rows_out) {
+    for (int r = 0; r < BATCH; r++) {
+    #pragma HLS DATAFLOW
+        input_t  data[N_IN];
+        result_t res[N_OUT];
+#pragma HLS ARRAY_PARTITION variable=data complete
+#pragma HLS ARRAY_PARTITION variable=res  complete
+        {{ kernel_name }}_unpack(rows_in, data);
+        {{ hls_top }}(data, res);  // the whole network for one row (hls4ml top, parameters baked in)
+        {{ kernel_name }}_pack(res, rows_out);
+    }
+}
+
+static void {{ kernel_name }}_write(hls::stream<{{ kernel_name }}_row_out>& rows,
+                                    hls::stream<ap_axis<128, 0, 0, 0>>& out, bool last_iter) {
+    for (int r = 0; r < BATCH; r++) {
+        {{ kernel_name }}_row_out y = rows.read();
+        for (int b = 0; b < OUT_BEATS; b++) {
+        #pragma HLS PIPELINE II=1
+            ap_uint<128> packed = 0;
+            for (int l = 0; l < OUT_LANES; l++) {
+            #pragma HLS UNROLL
+                int i = b * OUT_LANES + l;
+                if (i < N_OUT) {
+                    packed.range(l * OUT_BITS + OUT_BITS - 1, l * OUT_BITS) = y.v[i].range(OUT_BITS - 1, 0);
+                }
+            }
+            ap_axis<128, 0, 0, 0> beat;
+            beat.data = packed;
+            beat.keep = -1;
+            beat.last = (last_iter && OUT_PAD_BEATS == 0 && r == BATCH - 1 && b == OUT_BEATS - 1) ? 1 : 0;
+            out.write(beat);
+        }
+    }
+    for (int b = 0; b < OUT_PAD_BEATS; b++) {
+    #pragma HLS PIPELINE II=1
+        ap_axis<128, 0, 0, 0> beat;
+        beat.data = 0;
+        beat.keep = -1;
+        beat.last = (last_iter && b == OUT_PAD_BEATS - 1) ? 1 : 0;
+        out.write(beat);
+    }
+}
+
+// One iteration (BATCH rows): read | compute | write overlap (DATAFLOW).
+static void {{ kernel_name }}_iteration(hls::stream<ap_axis<128, 0, 0, 0>>& in,
+                                        hls::stream<ap_axis<128, 0, 0, 0>>& out, bool last_iter) {
+#pragma HLS DATAFLOW
+    hls::stream<{{ kernel_name }}_row_in>  rows_in;
+    hls::stream<{{ kernel_name }}_row_out> rows_out;
+#pragma HLS STREAM variable=rows_in  depth=4
+#pragma HLS STREAM variable=rows_out depth=4
+    {{ kernel_name }}_read(in, rows_in);
+    {{ kernel_name }}_compute(rows_in, rows_out);
+    {{ kernel_name }}_write(rows_out, out, last_iter);
+}
+
+extern "C" {
+
+void {{ kernel_name }}(hls::stream<ap_axis<128, 0, 0, 0>>& s_in_0,
+                       hls::stream<ap_axis<128, 0, 0, 0>>& s_out_0,
+                       int n_iter) {
+#pragma HLS INTERFACE axis port=s_in_0
+#pragma HLS INTERFACE axis port=s_out_0
+#pragma HLS INTERFACE s_axilite port=n_iter bundle=control
+#pragma HLS INTERFACE s_axilite port=return bundle=control
+
+    for (int it = 0; it < n_iter; it++) {
+        {{ kernel_name }}_iteration(s_in_0, s_out_0, it == n_iter - 1);
+    }
+}
+
+}

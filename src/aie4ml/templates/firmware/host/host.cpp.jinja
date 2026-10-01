@@ -229,7 +229,9 @@ int main(int argc, char* argv[])
     // AIE -> PLIO_ofm -> {{ k.name }} ({{ k.n_in }} in / {{ k.n_out }} out) -> PLIO_ifm -> AIE.
     auto {{ k.name }}_khdl = xrt::kernel(device, xclbin_uuid, "{{ k.name }}");
 {% endfor %}
+{% if not pl_only %}
     auto cghdl     = xrt::graph(device, xclbin_uuid, "dut");
+{% endif %}
 {% elif mode == 'external_stream' %}
     // traffic_gen (on-chip input source) and s2mm (output mover) are independent host-started
     // CUs (shared access). No mm2s (input is generated on-chip) and no tick_gen (traffic_gen
@@ -241,7 +243,9 @@ int main(int argc, char* argv[])
 
     // Step 1: Reset graph and load every layer's RTP artifacts (weights/bias/gamma/...),
     // generically over L.artifacts: 2d -> CAS_NUM x CAS_LENGTH tiles, 1d -> CAS_NUM chains.
+{% if not pl_only %}
     cghdl.reset();
+{% endif %}
 {% for L in layers %}
 {% for spec in L.artifacts %}
 {% if spec.kind == '2d' %}
@@ -301,7 +305,9 @@ int main(int argc, char* argv[])
     // harmless; the reverse order is not.
     auto {{ k.name }}_rhdl = {{ k.name }}_khdl({{ (['nullptr'] * (k.n_in + k.n_out)) | join(', ') }}, n_iter);
 {% endfor %}
+{% if not pl_only %}
     cghdl.run(n_iter);
+{% endif %}
 {% for mover in pl_plan.host.ofm_movers %}
     auto {{ mover.name }}_rhdl = {{ mover.name }}_khdl(out_bohdl{{ loop.index0 }}, {{ (['nullptr'] * mover.n_streams) | join(', ') }}{% if enable_pl_timing %},
                                nullptr, nullptr, nullptr{% endif %}, sizeOut{{ loop.index0 }}, n_iter);

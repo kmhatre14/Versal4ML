@@ -156,7 +156,7 @@ def _ofm_mover_name(index: int) -> str:
     """
     return 's2mm_1' if index == 0 else f's2mm_{index + 1}'
 # Hardware-emission vocabulary — the single source of truth both frontends validate against.
-PL_TARGETS = ('aie', 'hardware')
+PL_TARGETS = ('aie', 'hardware', 'pl')
 PL_MEMORIES = ('uram', 'bram')
 PL_DATA_MOVER_MODES = ('benchmark', 'memory_stream', 'external_stream')
 

@@ -44,6 +44,9 @@ class AIEModel:
         run_aie_passes(self.context, [cls() for cls in DEFAULT_PIPELINE])
         return self
 
+    def _pl_only(self) -> bool:
+        return str(self.context.aie_config.get('Target', 'aie')).lower() == 'pl'
+
     def write(self) -> 'AIEModel':
         self.run_pipeline()
         AIEProjectEmitter().emit(self.context)
@@ -75,7 +78,15 @@ class AIEModel:
         return result.returncode
 
     def compile(self) -> int:
+        if self._pl_only():  # target='pl': compile the hls4ml C-simulation of the PL kernel
+            self._pl_model().compile()
+            return 0
         return self.build(make_target='x86com')
+
+    def _pl_model(self):
+        if self.context.pl_hls_model is None:
+            raise RuntimeError("target='pl': run write() first; it generates the PL model.")
+        return self.context.pl_hls_model
 
     def predict(
         self,
@@ -92,7 +103,15 @@ class AIEModel:
         simulator: 'x86' (functional) or 'aie' (cycle-accurate aiesim).
         quantize_in / dequantize_out: convert inputs to and outputs from the ports' fixed-point types.
         aie_profile: aiesim with per-kernel profiling, for report(); slower.
+        target='pl' (or simulator='pl'): hls4ml's bit-accurate C simulation of the whole-model PL kernel.
         """
+        if self._pl_only() or simulator == 'pl':
+            import numpy as np
+
+            model = self._pl_model()
+            X = np.asarray(X, dtype=np.float32)
+            return np.asarray(model.predict(np.ascontiguousarray(X.reshape(X.shape[0], -1))))
+
         # A PL layer offload cuts the AIE graph, adding PLIO ports that only a PL kernel drives. The
         # AIE-only simulators cannot feed or drain those, so the array alone cannot produce a correct
         # result -- fail loudly rather than return quietly wrong numbers.

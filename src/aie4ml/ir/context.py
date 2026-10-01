@@ -223,6 +223,8 @@ class AIEBackendContext:
     # builds sub-models from it), and it holds framework objects (Keras layers) that cannot be
     # deep-copied, so __deepcopy__ shares it by reference.
     source_model: Any = None
+    # target='pl': the hls4ml Vitis model of the whole network (for C-simulation).
+    pl_hls_model: Any = None
     emitted: Optional[str] = None  # configuration_fingerprint() of the project last written
 
     def __deepcopy__(self, memo):

@@ -31,12 +31,19 @@ def _make_hls4ml_pass(aie_pass_instance):
             self.name = aie_pass_instance.name
 
         def transform(self, model):
+            if _pl_only(model):
+                return False  # target='pl': no AIE graph at all
             result = self._aie.transform(model)
             _trace_if_enabled(model, self.name)
             return result
 
     _Wrapper.__name__ = type(aie_pass_instance).__name__
     return _Wrapper
+
+
+def _pl_only(model) -> bool:
+    """target='pl': the whole model runs as one hls4ml kernel on the PL; the AIE pipeline is skipped."""
+    return str((model.config.get_config_value('AIEConfig', {}) or {}).get('Target', 'aie')).lower() == 'pl'
 
 
 def _trace_if_enabled(model, pass_name: str) -> None:
@@ -207,8 +214,8 @@ class AIEBackend(Backend):
         trace_ir=False,
         **_,
     ):
-        if str(target).lower() not in ('aie', 'hardware'):
-            raise ValueError(f"target must be 'aie' or 'hardware', got {target!r}.")
+        if str(target).lower() not in ('aie', 'hardware', 'pl'):
+            raise ValueError(f"target must be 'aie', 'hardware' or 'pl', got {target!r}.")
         target = str(target).lower()
 
         if str(pl_memory).lower() not in ('uram', 'bram'):

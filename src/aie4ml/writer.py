@@ -50,6 +50,8 @@ class AIEProjectEmitter:
         self._template_root = TEMPLATE_ROOT
 
     def emit(self, ctx):
+        if str(ctx.aie_config.get('Target', 'aie')).lower() == 'pl':
+            return self.emit_pl(ctx)
         output_dir = ctx.project_config.output_dir
         self._prepare_directories(output_dir)
 
@@ -75,6 +77,43 @@ class AIEProjectEmitter:
         else:
             pl_plan = None
         self._render_makefile(output_dir, ctx, env, pl_plan)
+        ctx.emitted = ctx.configuration_fingerprint()
+
+    def emit_pl(self, ctx):
+        """target='pl': the whole model as ONE hls4ml kernel on the PL, fed by DDR movers (no AIE)."""
+        from .pl_model import PL_KERNEL_NAME, build_pl_hls_model, pl_host_data_context, pl_system_context
+
+        output_dir = ctx.project_config.output_dir
+        (output_dir / 'pl').mkdir(parents=True, exist_ok=True)
+        (output_dir / 'host').mkdir(parents=True, exist_ok=True)
+        part = getattr(ctx.device, 'part', '') or ''
+        if not part:
+            raise RuntimeError(f'target=\'pl\' needs a Vitis "Part" for {ctx.device.platform!r} in aie_devices.json.')
+        hls_model = build_pl_hls_model(
+            ctx.source_model, output_dir=output_dir / 'pl' / f'{PL_KERNEL_NAME}_hls',
+            project_name=f'{PL_KERNEL_NAME}_hls', part=part,
+        )
+        ctx.pl_hls_model = hls_model  # kept for the C-simulation predict (simulator='pl')
+
+        env = Environment(
+            loader=FileSystemLoader(str(self._template_root / 'firmware')), trim_blocks=True, lstrip_blocks=True
+        )
+        system_io = pl_system_context(ctx, hls_model)
+        for kernel in system_io['pl_plan']['kernels']:
+            kernel_ctx = {**system_io, **kernel.get('context', {})}
+            name = kernel['name']
+            self._render_template(env, kernel['cpp_template'], output_dir / 'pl' / f'{name}.cpp', kernel_ctx)
+            self._render_template(env, kernel['cfg_template'], output_dir / 'pl' / f'{name}.cfg', kernel_ctx)
+        self._render_template(env, 'system.cfg.jinja', output_dir / 'system.cfg', system_io)
+        self._render_template(env, 'host/host.cpp.jinja', output_dir / 'host' / 'host.cpp', system_io)
+        self._render_template(env, 'host/data.h.jinja', output_dir / 'host' / 'data.h', pl_host_data_context(hls_model, int(ctx.aie_config['BatchSize'])))
+        context = {
+            'project_name': ctx.project_config.project_name, 'platform': ctx.device.platform,
+            'stamp': ctx.project_config.stamp, 'is_hardware': True, 'pl_only': True, 'pl_plan': system_io['pl_plan'],
+            'aie_compiler_target': ctx.device.aie_compiler_target,
+        }
+        self._render_template(env, 'Makefile.jinja', output_dir / 'Makefile', context)
+        # Record what was written, so build() reuses this project instead of regenerating it.
         ctx.emitted = ctx.configuration_fingerprint()
 
     def _prepare_directories(self, output_dir: Path):
@@ -191,6 +230,7 @@ class AIEProjectEmitter:
             'aie_compiler_target': ctx.device.aie_compiler_target,
             'stamp': ctx.project_config.stamp,
             'is_hardware': pl_plan is not None,
+            'pl_only': False,
             'pl_plan': pl_plan,
         }
         self._render_template(env, 'Makefile.jinja', output_dir / 'Makefile', context)
