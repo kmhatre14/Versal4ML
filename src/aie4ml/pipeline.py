@@ -40,8 +40,8 @@ HLS4ML_FLOW_SPEC = (
     ('fuse_pool', FusePool),
     ('fuse_pooled', FuseActivationCasts),  # a ReLU after a fused pool: max and ReLU commute
     ('fold_views', FoldViewOps),
+    ('pl_excise', ExcisePLNodes),  # before the search: it must only size the layers that stay on the AIE
     ('choose_parallelism', ChooseParallelism),  # AIEConfig Optimize
-    ('pl_excise', ExcisePLNodes),
     ('resolve', Resolve),
     ('legalize_layouts', LegalizeLayouts),
     ('pack', PackKernelArtifacts),
