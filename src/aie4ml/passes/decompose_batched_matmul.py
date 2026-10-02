@@ -158,6 +158,7 @@ class DecomposeBatchedMatmul(AIEPass):
             raise NotImplementedError(f'{qk.name}: expected the attn·V batched matmul after softmax.')
         dead[id(av)] = av
         av_directives = dict(av.directives or {})   # carry cas_length/etc to each head
+        qk_directives = dict(qk.directives or {})   # carry the Q.K^T layer's parallelism to each head's score
         v_operand = input_tensor_for_role(av, 'rhs')
         act_v = self._trace_projection(v_operand, dead)
 
@@ -187,6 +188,7 @@ class DecomposeBatchedMatmul(AIEPass):
                 out_shape=self._replace_last2(q_h.shape, n_tokens, n_tokens),
                 out_precision=score_prec,
                 scale=scale,
+                directives=qk_directives,
             )
             attn_h = self._make_softmax(
                 graph, f'{base}_h{h}_softmax', score_h, softmax_axis, attn_prec,

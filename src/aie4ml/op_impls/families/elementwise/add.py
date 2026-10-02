@@ -4,7 +4,7 @@ import math
 from typing import Any, ClassVar, Dict
 
 from ....aie_types import FloatIntent
-from ....ir.graph import ExecutionInstance, OpNode, input_tensor_for_role
+from ....ir.graph import STAGING_CONTRACTS, ExecutionInstance, OpNode, input_tensor_for_role
 from ...base import BufferLocation, OpImplFootprint, OpImplVariant, row_flow
 from ...common_types import PortBinding, PortMap, kernel_endpoints
 from ...registry import register_variant
@@ -62,7 +62,7 @@ class AddOpImplVariant(OpImplVariant):
     graph_name = 'elementwise_add_graph'
     param_template = 'elementwise_add'
     plevel = 10
-    supported_directives: ClassVar[frozenset] = frozenset({'parallelism'})
+    supported_directives: ClassVar[frozenset] = frozenset({'parallelism', 'staging_contract'})
 
     def matches(self, _node: OpNode, device, _directives) -> bool:
         return device.generation in ('AIE', 'AIE-ML', 'AIE-MLV2')
@@ -75,6 +75,17 @@ class AddOpImplVariant(OpImplVariant):
         adopted = _adopted_contract(node, input_contracts)
         first = next((t for t in (lhs_tensor, rhs_tensor) if t.name in input_contracts), None)
         staging_contract = 'outer' if first is None else input_contracts[first.name].contract
+        # staging_contract (directive): force how the add's ports split the tensor. A row-wise consumer
+        # downstream (e.g. the MLP row decomposition's concat) needs 'outer', which no Dense producer hands
+        # over. Forcing it drops the adopted producer layout; transport re-stages each mismatched input
+        # through a memory tile (classify picks memtile when the direct hand-over fails).
+        forced = (directives or {}).get('staging_contract')
+        if forced is not None:
+            if forced not in STAGING_CONTRACTS:
+                raise ValueError(f'{node.name}: staging_contract={forced!r} is not one of {sorted(STAGING_CONTRACTS)}.')
+            if adopted is not None and adopted.contract != forced:
+                adopted = None
+            staging_contract = forced
         # An operand read through a transpose crosses a memory tile anyway, which can re-shard it: the add keeps
         # its microtile, not its partition, so the next row-wise reduction needs no second memory tile.
         microtile_override = None

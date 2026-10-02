@@ -171,7 +171,7 @@ class LogicalIR:
             raise ValueError(
                 f'Cannot remove node {node.name}: it has {len(node.inputs)} inputs and {len(node.outputs)} outputs.'
             )
-        if mode == 'bypass':
+        elif mode == 'bypass':
             self._bypass_node(node)
         elif mode == 'contract':
             in_tv = node.inputs[0]

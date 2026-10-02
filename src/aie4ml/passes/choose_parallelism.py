@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 
 MODES = ('performance', 'resource')
 KEEP = 4  # designs kept per state and tile count, so the next ones are at hand when placement refuses one
-MAX_PARTIALS = 50_000
+MAX_PARTIALS = 200_000
 MAX_PLACEMENT_TRIALS = 16
 INTERVAL_TOLERANCE = 0.1  # intervals the estimate cannot tell apart
 

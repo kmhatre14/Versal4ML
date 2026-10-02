@@ -122,7 +122,10 @@ class ExcisePLNodes(AIEPass):
             # head_ln) still MATERIALIZES a real buffer in transport, so it is a valid intermediate
             # to cut against. Only a genuinely producer-less tensor (a true graph input) has no AIE
             # stage in front -- reject that (input-adjacent offload is not wired here).
-            if producer is None:
+            # A declared MODEL INPUT is fine (input-adjacent cut): the merged lowering no longer emits an
+            # explicit 'input' node, so the model input is producer-less. It is not re-tapped from the AIE;
+            # it stays a graph input and pl_offload feeds the PL kernel from its own DDR mover.
+            if producer is None and in_tv.name not in graph.input_tensor_names:
                 raise ValueError(
                     f"{layer}: run_on='pl' requires an INTERMEDIATE layer, but its input {in_tv.name!r} "
                     'is a graph input -- there is no AIE stage in front of it to cut against. To source '
@@ -153,7 +156,8 @@ class ExcisePLNodes(AIEPass):
         # now producer-less, which verify() rejects unless it is a declared graph input.
         graph.remove_node(node, mode='cut')
         for in_tv in activations:
-            graph.mark_graph_output(in_tv.name)  # AIE -> PL (one per input)
+            if in_tv.name not in graph.input_tensor_names:  # input-adjacent: fed by its own mover instead
+                graph.mark_graph_output(in_tv.name)  # AIE -> PL (one per input)
         graph.mark_graph_input(out_tv.name)      # PL  -> AIE
         graph.pl_cuts.append(
             PLCut(
@@ -204,8 +208,8 @@ class ExcisePLNodes(AIEPass):
                 f'inputs={sorted(inputs)} outputs={[t.name for t in outputs]}.'
             )
         in_tv, out_tv = next(iter(inputs.values())), outputs[0]
-        if in_tv.producer is None:
-            raise ValueError(f'PL subgraph {layers}: its input {in_tv.name!r} is a graph input; no AIE stage to cut against.')
+        if in_tv.producer is None and in_tv.name not in graph.input_tensor_names:
+            raise ValueError(f'PL subgraph {layers}: its input {in_tv.name!r} has no producer; no AIE stage to cut against.')
         if out_tv.name in graph.output_tensor_names:
             raise ValueError(f'PL subgraph {layers}: its output {out_tv.name!r} is the model output.')
         pl_others = [c.name for c in in_tv.consumers if c.name not in names and c.name in self._pl_names]
@@ -218,7 +222,8 @@ class ExcisePLNodes(AIEPass):
             graph.remove_node(m, mode='cut')
         for t in interior:  # now producer- and consumer-less; it only exists inside the PL kernel
             graph.tensors.pop(t.name, None)
-        graph.mark_graph_output(in_tv.name)
+        if in_tv.name not in graph.input_tensor_names:  # input-adjacent: fed by its own mover instead
+            graph.mark_graph_output(in_tv.name)
         graph.mark_graph_input(out_tv.name)
         graph.pl_cuts.append(
             PLCut(
