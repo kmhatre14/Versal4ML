@@ -20,11 +20,15 @@ void layernorm_base<ConfigT>::row_statistics(const int32_t (&sum_x)[N],
 {
     aie::vector<int32, N> var_i;
     for (unsigned r = 0; r < N; ++r) {
-        const int32_t mu = (sum_x[r] + (1 << (LOG2_COLS - 1))) >> LOG2_COLS;
+        int32_t mu;
+        if constexpr (COLS_POW2) mu = (sum_x[r] + (1 << (LOG2_COLS - 1))) >> LOG2_COLS;
+        else                     mu = floor_div_cols(sum_x[r] + (COLS >> 1));
         // sum((x-mu)^2) = sum_sq - 2*mu*sum_x + N*mu^2. The naive sum_sq/N - mu^2 loses
         // precision catastrophically for shifted inputs.
         const int32_t centered_sq = sum_sq[r] - 2 * mu * sum_x[r] + COLS * mu * mu;
-        int32_t var = centered_sq >> LOG2_COLS;
+        int32_t var;
+        if constexpr (COLS_POW2) var = centered_sq >> LOG2_COLS;
+        else                     var = (centered_sq <= 0) ? 0 : centered_sq / COLS;
         if (var < 0) var = 0;
         mu16[r]  = (int16_t)mu;
         var_i[r] = var + (int32_t)ConfigT::EPS_Q0;

@@ -28,6 +28,16 @@ public:
     static constexpr int OUT_SHIFT   = ConfigT::OUT_SHIFT;
     static constexpr int NORM_SHIFT  = 15;
 
+    // Row mean/variance divide by COLS. A power-of-2 COLS (d = 32, 64, 128, 256) uses upstream's shift by
+    // LOG2_COLS; any other multiple of 32 (e.g. d = 96, 192) uses the exact floor_div_cols / '/' below, as a
+    // shift would divide by the next-lower power of 2. Both give identical results when COLS is a power of 2.
+    static constexpr bool COLS_POW2 = (COLS & (COLS - 1)) == 0;
+    static constexpr int LOG2_COLS = []() constexpr {
+        int n = COLS, c = 0;
+        while (n > 1) { n >>= 1; ++c; }
+        return c;
+    }();
+
     // floor(x / COLS) for any COLS >= 1. COLS is a compile-time constant, so the
     // compiler lowers this to a multiply-high sequence rather than a real divide.
     // C++ '/' truncates toward zero, so negative x needs the bias term to floor.
