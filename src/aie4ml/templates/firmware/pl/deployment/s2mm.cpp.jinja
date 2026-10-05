@@ -54,6 +54,29 @@ static void recv_plio(
                       hls::stream<ev_t>& ev_last_recv{% endif %}) {
 #pragma HLS inline off
     if (enable) {
+{% if sequential_streams %}
+        // Streams are received ONE AFTER ANOTHER (all of s_in_0, then s_in_1, ...): the PL compute kernel
+        // this mover drains (output-adjacent PL layer) writes its result shards in that order, so a
+        // lockstep receiver would block on s_in_1 while the kernel still blocks on a full s_out_0.
+{% for s in range(n_streams) %}
+        for (int row = 0; row < rows_per_stream; row++) {
+        // Keep row/j un-flattened: Vitis HLS 2025.2 drops the is_iter0 guard on the ev_first_recv write
+        // below when it flattens this nest, so the RTL emits one event per iteration (C/RTL cosim
+        // mismatch). tick_gen reads the event once; the extras back-pressure s2mm into a hang.
+        #pragma HLS LOOP_FLATTEN off
+            ap_uint<512> w;
+            for (int j = 0; j < 4; j++) {
+            #pragma HLS PIPELINE II=1
+                ap_axis<128, 0, 0, 0> x = s_in_{{ s }}.read();
+                w.range((j + 1) * 128 - 1, j * 128) = x.data;
+{% if enable_pl_timing and s == 0 %}
+                if (is_iter0 && row == 0 && j == 0) { emit_event(ev_first_recv); }  // first beat of iter0
+{% endif %}
+            }
+            buf[{{ s }}][row] = w;
+        }
+{% endfor %}
+{% else %}
         for (int row = 0; row < rows_per_stream; row++) {
 {% for s in range(n_streams) %}
             ap_uint<128> slc_{{ s }}[4];
@@ -82,6 +105,7 @@ static void recv_plio(
             buf[{{ s }}][row] = w{{ s }};
 {% endfor %}
         }
+{% endif %}
 {% if enable_pl_timing %}
         if (is_iter0) { emit_event(ev_last_recv); }    // last PLIO_ofm beat of iter0
 {% endif %}

@@ -82,11 +82,13 @@ def row_band_descriptor(base, buf_dims, slot: int, n_ports: int, access: str) ->
             f'cut row-join needs the full feature axis in the buffer, but buffer inner dim '
             f'{buf_dims[inner]} != full {full[inner]} (feature-sharded cut buffers unsupported).'
         )
-    if int(buf_dims[outer]) % int(n_ports) != 0:
-        raise NotImplementedError(
-            f'cut row-join: {buf_dims[outer]} rows do not split evenly across {n_ports} PLIO ports.'
-        )
-    slice_outer = int(buf_dims[outer]) // int(n_ports)
+    # Split the LOGICAL rows, not the memtile box: the box also spans the producer's padded rows
+    # (e.g. a dense M-tile of 8 over 4 real rows), and banding those would put whole padding bands on a
+    # PLIO -- more beats per stream than the PL kernel / s2mm expect (output-adjacent cut hang).
+    rows = int(full[outer]) if full is not None else int(buf_dims[outer])
+    if rows % int(n_ports) != 0:
+        raise NotImplementedError(f'cut row-join: {rows} rows do not split evenly across {n_ports} PLIO ports.')
+    slice_outer = rows // int(n_ports)
     tiling = list(buf_dims)
     tiling[outer] = slice_outer  # full inner (all features), sliced outer (batch/n_ports)
     offset = [0 for _ in buf_dims]
@@ -178,11 +180,13 @@ def row_band_descriptor(base, buf_dims, slot: int, n_ports: int, access: str) ->
             f'cut row-join needs the full feature axis in the buffer, but buffer inner dim '
             f'{buf_dims[inner]} != full {full[inner]} (feature-sharded cut buffers unsupported).'
         )
-    if int(buf_dims[outer]) % int(n_ports) != 0:
-        raise NotImplementedError(
-            f'cut row-join: {buf_dims[outer]} rows do not split evenly across {n_ports} PLIO ports.'
-        )
-    slice_outer = int(buf_dims[outer]) // int(n_ports)
+    # Split the LOGICAL rows, not the memtile box: the box also spans the producer's padded rows
+    # (e.g. a dense M-tile of 8 over 4 real rows), and banding those would put whole padding bands on a
+    # PLIO -- more beats per stream than the PL kernel / s2mm expect (output-adjacent cut hang).
+    rows = int(full[outer]) if full is not None else int(buf_dims[outer])
+    if rows % int(n_ports) != 0:
+        raise NotImplementedError(f'cut row-join: {rows} rows do not split evenly across {n_ports} PLIO ports.')
+    slice_outer = rows // int(n_ports)
     tiling = list(buf_dims)
     tiling[outer] = slice_outer  # full inner (all features), sliced outer (batch/n_ports)
     offset = [0 for _ in buf_dims]

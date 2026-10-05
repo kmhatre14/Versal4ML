@@ -123,6 +123,11 @@ class PLCut:
     # order, each with its output precision (the tensors between members leave the IR). Empty for a
     # single-layer cut.
     members: Tuple[Tuple[str, Any], ...] = ()
+    # OUTPUT-ADJACENT cut: the excised layer's output IS the model output, so no AIE stage consumes it.
+    # The PL kernel's result goes straight to DDR (the model's s2mm drains the kernel's s_out streams);
+    # cut_in_tensor then names that model output (kept in the IR for its precision/shape, but it is no
+    # longer an AIE graph input or output).
+    output_adjacent: bool = False
 
 
 @dataclass

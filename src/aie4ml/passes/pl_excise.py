@@ -142,12 +142,16 @@ class ExcisePLNodes(AIEPass):
                     'feeding two PL cuts (two PLIO taps) is not supported.'
                 )
 
-        if out_tv.name in graph.output_tensor_names:
-            raise ValueError(
-                f"{layer}: run_on='pl' requires an INTERMEDIATE layer, but its output "
-                f'{out_tv.name!r} is the model output -- no AIE stage would consume the PL result.'
+        # OUTPUT-ADJACENT cut (the mirror of the input-adjacent one): the layer's output is the model
+        # output, so its PL result goes straight to DDR through the model's s2mm instead of back into
+        # the AIE. Only a single-output layer with no other (AIE) consumer of that output.
+        output_adjacent = out_tv.name in graph.output_tensor_names
+        if output_adjacent and out_tv.consumers:
+            raise NotImplementedError(
+                f"{layer}: run_on='pl' on a layer whose output is the model output AND also feeds AIE "
+                f'layers {[c.name for c in out_tv.consumers]} is not supported.'
             )
-        if not out_tv.consumers:
+        if not output_adjacent and not out_tv.consumers:
             raise ValueError(f'{layer}: output {out_tv.name!r} has no consumers; nothing to cut back into.')
 
         width = self._cut_width(layer, activations + [out_tv])
@@ -158,7 +162,10 @@ class ExcisePLNodes(AIEPass):
         for in_tv in activations:
             if in_tv.name not in graph.input_tensor_names:  # input-adjacent: fed by its own mover instead
                 graph.mark_graph_output(in_tv.name)  # AIE -> PL (one per input)
-        graph.mark_graph_input(out_tv.name)      # PL  -> AIE
+        if output_adjacent:  # PL -> DDR: no longer an AIE graph output; kept as a tensor for its precision
+            graph.output_tensor_names.remove(out_tv.name)
+        else:
+            graph.mark_graph_input(out_tv.name)      # PL  -> AIE
         graph.pl_cuts.append(
             PLCut(
                 node_name=node.name,
@@ -167,13 +174,14 @@ class ExcisePLNodes(AIEPass):
                 cut_in_tensor=out_tv.name,
                 width=width,
                 reduces_features=node.op_type in _FEATURE_REDUCTION_OPS,
+                output_adjacent=output_adjacent,
             )
         )
 
         ins = ', '.join(t.name for t in activations)
         print(
             f"[aie4ml] run_on='pl': excised {layer!r} from the AIE graph "
-            f'(AIE -> [{ins}] -> PL -> {out_tv.name} -> AIE).'
+            f"(AIE -> [{ins}] -> PL -> {out_tv.name} -> {'DDR (model output)' if output_adjacent else 'AIE'})."
         )
 
     def _excise_group(self, graph, members) -> None:

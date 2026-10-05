@@ -101,7 +101,7 @@ class TransportCollector:
             # the CONSUMER's buffer coordinates so graph_input_port_descs can deliver the slice.
             return self._graph_input_slice_connection(
                 consumer, slice_tensor, consumer_group, source_name,
-                int(slice_view['axis']), int(slice_view['start']), int(slice_view['extent']),
+                int(view.axis), int(part.start), int(part.extent),
             )
         ports, offset_base = self._slice_producer_ports(
             producer,
@@ -137,7 +137,7 @@ class TransportCollector:
         return Connection(
             source_name,
             Endpoint(None, source_name, 'graph_input'),
-            Endpoint(consumer, slice_tensor.name, consumer_group),
+            Endpoint(consumer, slice_tensor, consumer_group),
         )
 
     def _pin_relay_writer_count(self, cut_in_name: str, extent: int) -> None:

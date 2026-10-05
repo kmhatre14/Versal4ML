@@ -391,6 +391,7 @@ def build_pl_plan(
     model_ofm_ports: List[int] | None = None,
     pl_kernels: List[Any] | None = None,
     plio_width_bits: int = 128,
+    output_kernel: str | None = None,
 ) -> Dict[str, Any]:
     """Describe the PL data path for a given ``PLDataMoverMode``: which kernels to emit,
     the v++ linker connectivity (``nk=`` / ``sc=``), and the host's timing wiring.
@@ -463,6 +464,12 @@ def build_pl_plan(
             },
         }
 
+    if output_kernel is not None and mode != 'memory_stream':
+        raise NotImplementedError(
+            f"an output-adjacent PL kernel ({output_kernel}) needs PLDataMoverMode='memory_stream' "
+            f'(its result is drained to DDR by the model s2mm); got {mode!r}.'
+        )
+
     if mode == 'memory_stream':
         # One mm2s CU per INPUT tensor and one s2mm CU per OUTPUT tensor. Each mover feeds/drains
         # ALL of its tensor's PLIO streams (N_*_STREAMS = the tensor's port count) and owns its own
@@ -505,12 +512,17 @@ def build_pl_plan(
                 _kernel_entry(
                     name,
                     _DEPLOYMENT_TEMPLATE_DIR,
-                    {'n_streams': k, 'kernel_name': name, 'ofm_per_stream': int(spec['ofm_per_stream'])},
+                    {'n_streams': k, 'kernel_name': name, 'ofm_per_stream': int(spec['ofm_per_stream']),
+                     # draining an output-adjacent PL kernel: receive its shards in the order it writes them
+                     'sequential_streams': output_kernel is not None},
                     template_base='s2mm',
                 )
             )
             nk.append(f'{name}:1:{name}')
-            sc += [f'ai_engine_0.PLIO_ofm_{base + i}:{name}.s_in_{i}' for i in range(k)]
+            if output_kernel is not None:  # model output produced by a PL kernel: drain its s_out streams
+                sc += [f'{output_kernel}.s_out_{i}:{name}.s_in_{i}' for i in range(k)]
+            else:
+                sc += [f'ai_engine_0.PLIO_ofm_{base + i}:{name}.s_in_{i}' for i in range(k)]
         # Host mover info: name + stream count (the host launch emits one nullptr per stream port).
         ifm_info = [{'name': n, 'n_streams': int(s['n_streams']), 'timing': enable_pl_timing}
                     for n, s in zip(ifm_movers, ifm_tensors)]
@@ -745,6 +757,7 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
         model_ofm_ports=boundary.model_ofm_ports,
         pl_kernels=boundary.kernels,
         plio_width_bits=int(ctx.device.plio_width_bits),
+        output_kernel=boundary.output_kernel,
     )
     enable_pl_timing = pl_plan['enable_pl_timing']
     # Feed movers for input-adjacent PL kernels hold their own ping-pong buffers.

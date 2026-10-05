@@ -65,6 +65,10 @@ class PLKernelSpec:
     # model-input DDR buffer (same data the AIE's own mover streams for the residual). Names that
     # model-input tensor; when set, cut_out_port_groups is empty and s_in is wired mover.s_out -> s_in.
     input_mover_tensor: str | None = None
+    # OUTPUT-ADJACENT cut: the excised layer's output IS the model output. The kernel's s_out streams go
+    # straight to the model's s2mm (DDR) instead of PLIO_ifm, so cut_in_ports is empty and the kernel has
+    # as many output streams as input streams (the wrapper pairs them shard for shard).
+    output_to_model: bool = False
 
     @property
     def is_input_adjacent(self) -> bool:
@@ -89,12 +93,12 @@ class PLKernelSpec:
 
     @property
     def n_out(self) -> int:
-        return len(self.cut_in_ports)
+        return len(self.cut_out_port_groups[0]) if self.output_to_model else len(self.cut_in_ports)
 
     @property
     def shards_per_input(self) -> int:
         """PLIO streams carrying one operand (== the output shard count; the wrapper pairs them)."""
-        return len(self.cut_in_ports)
+        return self.n_out
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,10 @@ class BoundaryPlan:
     model_input_tensor: str
     model_output_tensor: str
     kernels: List[PLKernelSpec]
+    # Name of the OUTPUT-ADJACENT PL kernel whose s_out streams the model's s2mm drains, or None (the AIE
+    # produces the model output). When set, model_output_tensor / model_ofm_ports describe that kernel's
+    # INPUT (the AIE's last output): same shape and element width, so they size the s2mm exactly.
+    output_kernel: str | None = None
 
     @property
     def has_cuts(self) -> bool:
@@ -129,6 +137,16 @@ def resolve_pl_offload(model_or_ctx, layout) -> BoundaryPlan:
 
     model_inputs = [t for t in layout.inputs if t not in cut_in_names]
     model_outputs = [t for t in layout.outputs if t not in cut_out_names]
+    out_cuts = [c for c in cuts if c.output_adjacent]
+    if len(out_cuts) > 1:
+        raise NotImplementedError(f'{len(out_cuts)} output-adjacent PL cuts; only one model output is supported.')
+    if out_cuts:  # the model output comes from a PL kernel; size its s2mm from the AIE -> PL stream feeding it
+        if model_outputs or len(out_cuts[0].cut_out_tensors) != 1:
+            raise NotImplementedError(
+                f'{out_cuts[0].source_layer}: an output-adjacent PL layer needs a single input and must produce '
+                f'the only model output (AIE outputs left: {model_outputs}).'
+            )
+        model_outputs = [out_cuts[0].cut_out_tensors[0]]
     if len(model_inputs) != 1 or len(model_outputs) != 1:
         raise RuntimeError(
             'system I/O plan supports exactly one graph input and one graph output tensor. After '
@@ -141,14 +159,16 @@ def resolve_pl_offload(model_or_ctx, layout) -> BoundaryPlan:
         model_ofm_ports=[p.port for p in layout.outputs[model_outputs[0]]],
         model_input_tensor=model_inputs[0],
         model_output_tensor=model_outputs[0],
-        kernels=[_kernel_spec(ctx, layout, cut) for cut in cuts],
+        kernels=(kernels := [_kernel_spec(ctx, layout, cut) for cut in cuts]),
+        output_kernel=next((k.name for k in kernels if k.output_to_model), None),
     )
 
 
 def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
     """Describe the PL kernel that replaces one excised layer (single- or multi-input)."""
-    in_ports = layout.inputs.get(cut.cut_in_tensor)  # PL -> AIE
-    if not in_ports:
+    # OUTPUT-ADJACENT: no PL -> AIE ports; the result streams pair shard for shard with the input streams.
+    in_ports = [] if cut.output_adjacent else layout.inputs.get(cut.cut_in_tensor)  # PL -> AIE
+    if not in_ports and not cut.output_adjacent:
         raise RuntimeError(
             f'{cut.source_layer}: cut-in {cut.cut_in_tensor!r} did not materialize as PLIO ports. '
             'The physical plan and the recorded cut disagree.'
@@ -182,7 +202,7 @@ def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
     # producers' output sharding (each operand's CAS_NUM) and the consumer's input sharding
     # (CAS_LENGTH); reject a mismatch. (An input-adjacent operand is mover-fed on exactly n_out
     # streams by construction, so it needs no such check.)
-    n_out = len(in_ports)
+    n_out = len(out_groups[0]) if cut.output_adjacent else len(in_ports)
     for tname, group in zip((t for t in cut.cut_out_tensors if t != input_mover_tensor), out_groups):
         if len(group) != n_out:
             raise NotImplementedError(
@@ -191,7 +211,7 @@ def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
             )
 
     # All operands + the result share a shape here (elementwise/reduction), so beats/stream agree.
-    beats = _beats_per_iter(cut.source_layer, 'PL->AIE', ctx, in_ports)
+    beats = _beats_per_iter(cut.source_layer, 'PL->AIE', ctx, in_ports or out_groups[0])
     for tname, group in zip((t for t in cut.cut_out_tensors if t != input_mover_tensor), out_groups):
         b = _beats_per_iter(cut.source_layer, f'AIE->PL[{tname}]', ctx, group)
         if b != beats:
@@ -223,6 +243,7 @@ def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
         cpp_template=f'{_COMPUTE_TEMPLATE_DIR}/{_HLS4ML_KERNEL}.cpp.jinja',
         cfg_template=f'{_COMPUTE_TEMPLATE_DIR}/{_HLS4ML_KERNEL}.cfg.jinja',
         input_mover_tensor=input_mover_tensor,
+        output_to_model=bool(cut.output_adjacent),
     )
 
 
