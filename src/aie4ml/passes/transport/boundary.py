@@ -224,7 +224,7 @@ def row_band_writer_descs(read_descs: Dict[int, Dict[str, Any]], port_base: int,
     }
 
 
-def graph_input_port_descs(entry, execution, port_base: int) -> Dict[int, Dict[str, Any]]:
+def graph_input_port_descs(entry, execution, port_base: int, ctx=None) -> Dict[int, Dict[str, Any]]:
     """Reader descriptors of a graph input's memtile buffer, keyed by graph port (port_base + the
     consumer's local port). The writer count may exceed the reader count only for a row-complete
     cut-in, whose writers are row bands built separately (row_band_writer_descs)."""
@@ -233,7 +233,12 @@ def graph_input_port_descs(entry, execution, port_base: int) -> Dict[int, Dict[s
     binding = inst.ports.inputs[consumer.tensor]
     consumer_ports = consumer.selected_ports(binding.count)
     count = len(consumer_ports)
-    rebalanced = _row_complete_cut_in(ctx, entry.logical_tensor) and int(entry.producer_port_count) != count
+    # ctx: only the pipeline pass knows the PL cuts; the design search (no ctx) keeps the strict count check.
+    rebalanced = (
+        ctx is not None
+        and int(entry.producer_port_count) != count
+        and _row_complete_cut_in(ctx, entry.logical_tensor)
+    )
     if count != int(entry.producer_port_count) and not rebalanced:
         raise ValueError(
             f'{entry.logical_tensor}: graph-input producer_ports must match consumer port count '

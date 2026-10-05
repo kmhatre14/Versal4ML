@@ -64,7 +64,7 @@ class LegalizeMemtilePortLimits(AIEPass):
                     next_graph_input_port += writer_count
                     if is_multicast:
                         shared_cutin_base[entry.logical_tensor] = (port_base, writer_count)
-                descriptors = graph_input_port_descs(entry, execution, port_base)
+                descriptors = graph_input_port_descs(entry, execution, port_base, ctx=ctx)
                 stream = uses_stream(execution, entry.endpoints())
                 if writer_count == len(descriptors):
                     writers = graph_input_writer_port_descs(descriptors, stream=stream)
