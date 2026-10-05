@@ -8,8 +8,8 @@ from ....aie_types import FloatIntent
 from ....errors import ConfigRefused
 from ....ir.graph import ExecutionInstance, OpNode, has_input_role, input_tensor_for_role, shard_major_order
 from ....passes.utils import sanitize_identifier
-from ...base import BufferLocation, OpImplFootprint, OpImplVariant, row_flow
-from ...common_types import PORT_KIND_STREAM, PortBinding, PortMap
+from ...base import BufferLocation, OpImplFootprint, OpImplVariant, StreamLocation, cascade_ports
+from ...common_types import PORT_KIND_BUFFER, PORT_KIND_STREAM, PortBinding, PortMap
 from ...registry import register_variant
 from ...utils import ParallelismConfig, inherited_microtile, parse_directives
 from ...utils.io import view_shape
@@ -46,7 +46,7 @@ class _BaseDenseMatmulVariant(OpImplVariant):
 
     contract: ClassVar[str]
     supported_directives: ClassVar[frozenset] = frozenset({'parallelism', 'microtiling'})
-    row_blocks: ClassVar[int] = 2  # row microtiles the kernel computes per step
+    row_blocks: ClassVar[int] = 2  # row microtiles the kernel computes per step, where the tiling allows
 
     def work(self, node, config) -> int:
         lhs = config.io_views[input_tensor_for_role(node, 'lhs').name].tile
@@ -68,7 +68,6 @@ class _BaseDenseMatmulVariant(OpImplVariant):
         )
         params['stream_in'] = self.input_port_kind == PORT_KIND_STREAM
         params['stream_out'] = self.output_port_kind == PORT_KIND_STREAM
-        params['row_blocks'] = self.row_blocks
         return params
 
     def kernel_outer_extent(self, lhs_view):
@@ -126,6 +125,7 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
             device,
             precision['lhs'],
             precision['rhs'],
+            directives.get('microtiling'),
             required_lhs_microtile=required_microtile,
             preferred_lhs_microtile=inherited_microtile(node, input_contracts) if one_block else None,
             fewest_rows=one_block,
@@ -138,8 +138,10 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
             self.contract,
             parallel_cfg=parallel_cfg,
             row_blocks=self.row_blocks,
+            # dense_vector.cpp, a buffer kernel, takes a chain whose rows the two-block kernel cannot hold
+            one_block_chains=self.input_port_kind == PORT_KIND_BUFFER and self.output_port_kind == PORT_KIND_BUFFER,
         )
-        io_views = _build_matmul_io_views(node, microtiling, tiling, self.row_blocks)
+        io_views = _build_matmul_io_views(node, microtiling, tiling)
         check_register_transpose(node, io_views, device)
         # K stored shard by shard is still K: the kernel reduces over it whatever its order, so the weight rows
         # follow it (see pack) and every tiling of it stays legal.
@@ -182,6 +184,7 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
                 use_bias=has_input_role(node, 'bias'),
             ),
             lhs_inner_shards=lhs_inner_shards,
+            row_blocks=tiling.row_blocks,
         )
 
     def input_inner_shards(self, node, config, tensor_name):
@@ -235,20 +238,7 @@ class _DenseVariantBase(_BaseDenseMatmulVariant):
         )
 
     def buffer_locations(self, _node, config, anchor_row):
-        locations = []
-        cas_num = int(config.parallelism.cas_num)
-        cas_length = int(config.parallelism.cas_length)
-        outer = config.parallelism.contract == 'outer'
-        for chain in range(cas_num):
-            flow = row_flow(config.alternating_horizontal, int(anchor_row) + chain, cas_length)
-            for pos in range(cas_length):
-                idx = chain * cas_length + pos
-                tile_col = cas_length - 1 - pos if flow.reversed else pos
-                port = idx if outer else pos
-                locations.append(BufferLocation('in1', port, tile_col + flow.input_col, chain, (0, 3)))
-            last = 0 if flow.reversed else cas_length - 1
-            locations.append(BufferLocation('out1', chain, last + flow.output_col, chain, (0, 3)))
-        return tuple(locations)
+        return tuple(BufferLocation(g, p, col, row, (0, 3)) for g, p, row, _, col in cascade_ports(config, anchor_row))
 
     def get_artifacts(self, inst: ExecutionInstance):
         inst_name = sanitize_identifier(inst.name)
@@ -372,7 +362,9 @@ class DenseVectorOpImplVariant(DenseOpImplVariant):
         if not super().matches(node, device, directives):
             return False
         precision, _ = resolve_operand_precision(node, device)
-        block = _resolve_tile_cfg(node, device, precision['lhs'], precision['rhs'], fewest_rows=True)
+        block = _resolve_tile_cfg(
+            node, device, precision['lhs'], precision['rhs'], directives.get('microtiling'), fewest_rows=True
+        )
         rows = int(np.prod(view_shape(node, input_tensor_for_role(node, 'lhs'), 'inputs')[:-1]))
         return rows <= block.microtile_m
 
@@ -450,6 +442,12 @@ def _check_stream_rows(node, config: DenseConfig, axes) -> None:
         )
 
 
+def _stream_locations(config, anchor_row, group: str) -> tuple:
+    return tuple(
+        StreamLocation(g, p, col, row) for g, p, row, col, _ in cascade_ports(config, anchor_row) if g == group
+    )
+
+
 class _StreamInputDenseMixin:
     """Dense whose LHS arrives on a core stream in row order, re-tiled in registers instead of by a DMA."""
 
@@ -457,6 +455,9 @@ class _StreamInputDenseMixin:
 
     def buffer_locations(self, node, config, anchor_row):
         return tuple(loc for loc in super().buffer_locations(node, config, anchor_row) if loc.port_group != 'in1')
+
+    def stream_locations(self, node, config, anchor_row):
+        return super().stream_locations(node, config, anchor_row) + _stream_locations(config, anchor_row, 'in1')
 
     def describe_input_staging(self, _node, config, tensor_name, port, _producer=None):
         return describe_stream_staging(
@@ -475,6 +476,9 @@ class _StreamOutputDenseMixin:
 
     def buffer_locations(self, node, config, anchor_row):
         return tuple(loc for loc in super().buffer_locations(node, config, anchor_row) if loc.port_group != 'out1')
+
+    def stream_locations(self, node, config, anchor_row):
+        return super().stream_locations(node, config, anchor_row) + _stream_locations(config, anchor_row, 'out1')
 
     def describe_output_staging(self, _node, config, tensor_name, port):
         return describe_stream_staging(config.io_views[tensor_name], port, 'write', self.contract)

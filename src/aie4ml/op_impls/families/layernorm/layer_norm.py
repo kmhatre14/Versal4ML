@@ -78,6 +78,14 @@ class _LayerNormVariantBase(OpImplVariant):
     plevel = 10
     supported_directives: ClassVar[frozenset] = frozenset({'layout', 'parallelism'})
 
+    def work(self, node: OpNode, config) -> int:
+        """Multiply-accumulates' time one tile takes per call: int8 LayerNorm on an AIE-ML tile took about 300 cc per
+        statistics call, one per 16 rows, beside 34 cc a row and 0.22 cc an element (4x64: 468 cc, 16x64: 1062,
+        16x128: 1285), counted at its 256 int8 multiply-accumulates a cycle."""
+        *rows, cols = config.io_views[input_tensor_for_role(node, 'lhs').name].tile
+        rows = math.prod(rows)
+        return round((300 * math.ceil(rows / 16) + rows * (34 + 0.22 * cols)) * 256)
+
     def matches(self, node: OpNode, device, _directives) -> bool:
         if not layout_variant_matches(node, self.layout_name):
             return False
@@ -91,7 +99,7 @@ class _LayerNormVariantBase(OpImplVariant):
         # int8 output always (feeds the next int8 matmul); input may be int16 (residual stream).
         return int(in_prec.width) in (8, 16) and bool(in_prec.signed) and int(out_prec.width) == 8 and bool(out_prec.signed)
 
-    def resolve_microtile(self, _node: OpNode, _input_contracts):
+    def resolve_microtile(self, _node: OpNode, _directives, _input_contracts):
         """The microtile this variant normalises in, or None when it works on whole rows."""
         return None
 
@@ -140,7 +148,7 @@ class _LayerNormVariantBase(OpImplVariant):
             descending=True,
         )
 
-        microtile = self.resolve_microtile(node, input_contracts)
+        microtile = self.resolve_microtile(node, directives, input_contracts)
         io_views = build_io_views(
             node,
             [in_tensor],
@@ -301,17 +309,17 @@ class LayerNormTiledOpImplVariant(_LayerNormVariantBase):
     plevel = 11
     kernel_transposes_microtile = True
 
-    def resolve_microtile(self, node: OpNode, input_contracts):
+    def resolve_microtile(self, node: OpNode, directives, input_contracts):
         """Match the producer's microtile so the edge is direct; else choose our own."""
-        return inherited_microtile(node, input_contracts) or self.preferred_microtile(node)
+        return inherited_microtile(node, input_contracts) or self.preferred_microtile(node, directives)
 
-    def preferred_microtile(self, node: OpNode) -> MicrotileShape:
+    def preferred_microtile(self, node: OpNode, directives) -> MicrotileShape:
         """This kernel's own microtile when nothing upstream constrains it (e.g., a graph boundary).
 
         A `microtiling` directive pins it (microtile_m -> row band, microtile_n -> feature block);
         otherwise 4x8.
         """
-        mt = node.directives.get('microtiling')
+        mt = directives.get('microtiling')
         if mt is None:
             return MicrotileShape(outer=4, inner=8)
         if set(mt) != {'microtile_m', 'microtile_n'}:

@@ -72,6 +72,15 @@ class _SoftmaxVariantBase(OpImplVariant):
     plevel = 10
     supported_directives: ClassVar[frozenset] = frozenset({'approximation', 'layout', 'parallelism', 'cols_valid'})  # cols_valid: key-padding mask (resolve() below)
 
+    def work(self, node: OpNode, config) -> int:
+        """Multiply-accumulates' time one tile takes per call, mostly per row: int8 HCCS on an AIE-ML tile took about
+        22 cc a row and 0.18 cc an element with the CLB reciprocal (16x64: 545 cc, 64x128: 2929), about 235 and 0.3
+        with the exact one (16x64: 4064), counted at its 256 int8 multiply-accumulates a cycle. The exp Softmax is
+        slower still; it is costed as exact HCCS."""
+        *rows, cols = config.io_views[input_tensor_for_role(node, 'lhs').name].tile
+        per_row, per_element = (22, 0.18) if config.use_clb else (235, 0.3)
+        return round(math.prod(rows) * (per_row + per_element * cols) * 256)
+
     def matches(self, node: OpNode, device, _directives) -> bool:
         if not layout_variant_matches(node, self.layout_name):
             return False
@@ -85,7 +94,7 @@ class _SoftmaxVariantBase(OpImplVariant):
         in_prec = resolve_exact_storage_dtype(in_tensor.precision, namespace='lhs', layer_name=node.name)
         return in_prec.format == 'int8'
 
-    def resolve_microtile(self, _node: OpNode, _input_contracts):
+    def resolve_microtile(self, _node: OpNode, _directives, _input_contracts):
         """The microtile this variant reads/writes, or None when it works on whole rows."""
         return None
 
@@ -111,7 +120,8 @@ class _SoftmaxVariantBase(OpImplVariant):
         in_shape = tuple(int(x) for x in view_shape(node, in_tensor, 'inputs'))
         full_inner, outer_prefix, last_outer = extract_inner_outer(in_shape)
         vec_size = softmax_vec_size(precision['lhs'], device)
-        if full_inner % vec_size != 0:
+        microtile = self.resolve_microtile(node, directives, input_contracts)
+        if microtile is None and full_inner % vec_size != 0:  # the tiled kernels check their microtile instead
             raise ValueError(
                 f'{node.name}: softmax axis length {full_inner} must be a multiple of vec_size={vec_size}; '
                 'pad the softmax dimension before lowering.'
@@ -133,6 +143,7 @@ class _SoftmaxVariantBase(OpImplVariant):
 
         in_bpp = storage_bytes_for_spec(precision['lhs'])
         out_bpp = storage_bytes_for_spec(precision['output'])
+        scratch_rows = microtile.outer if microtile else 1  # the int16 scores kept between passes
         cas_num, tile_outer = find_tile_split(
             partition_size=last_outer,
             max_rows=max(1, int(device.rows) - int(device.row_start)),
@@ -140,7 +151,7 @@ class _SoftmaxVariantBase(OpImplVariant):
             tile_bytes_fn=lambda to: max(
                 outer_prefix * to * full_inner * in_bpp,
                 outer_prefix * to * full_inner * out_bpp,
-                full_inner * 2,
+                scratch_rows * full_inner * 2,
             ),
             parallel_cfg=parallel_cfg,
             input_contracts=input_contracts,
@@ -148,7 +159,6 @@ class _SoftmaxVariantBase(OpImplVariant):
             contract='outer',
         )
 
-        microtile = self.resolve_microtile(node, input_contracts)
         io_views = build_io_views(
             node,
             [in_tensor],
@@ -249,17 +259,17 @@ class _SoftmaxTiledMixin:
     # Prefer microtiled execution when layout is unconstrained; explicit layout wins in matches().
     plevel = 11
 
-    def resolve_microtile(self, node: OpNode, input_contracts):
+    def resolve_microtile(self, node: OpNode, directives, input_contracts):
         """Match the producer's microtile so the edge is direct; else choose our own."""
-        return inherited_microtile(node, input_contracts) or self.preferred_microtile(node)
+        return inherited_microtile(node, input_contracts) or self.preferred_microtile(node, directives)
 
-    def preferred_microtile(self, node: OpNode) -> MicrotileShape:
+    def preferred_microtile(self, node: OpNode, directives) -> MicrotileShape:
         """This kernel's own microtile when nothing upstream constrains it (e.g., a graph boundary).
 
         A `microtiling` directive pins it (microtile_m -> row band, microtile_n -> feature block);
         otherwise 4x8.
         """
-        mt = node.directives.get('microtiling')
+        mt = directives.get('microtiling')
         if mt is None:
             return MicrotileShape(outer=4, inner=8)
         if set(mt) != {'microtile_m', 'microtile_n'}:

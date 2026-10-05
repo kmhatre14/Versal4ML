@@ -10,9 +10,23 @@ from aie4ml.op_impls import get_family_resolver_registry
 from aie4ml.op_impls.families.conv2d.conv2d import Conv2dOpImplVariant
 from aie4ml.passes import choose_parallelism, placement
 from aie4ml.passes.resolve import resolve_instance
+from aie4ml.passes.transport.collect import TransportCollector
+from aie4ml.passes.transport.legality import direct_pairing
 from frontends.test_onnx_aie1 import _dense_model, _normalization_chain_model
 from frontends.test_onnx_aie1_views import _split_model
-from helpers import PART, TensorProto, assert_aie_matches_onnx, helper, lower, make_model, memtiles
+from helpers import (
+    PART,
+    TensorProto,
+    assert_aie_matches_onnx,
+    dq,
+    helper,
+    lower,
+    make_model,
+    memtiles,
+    numpy_helper,
+    qdq,
+    qparams,
+)
 from ops.test_conv2d import AIE1_PART, MLV2_PART, H, W, _conv, _start, _strided_chain_model
 
 PARTS = {'aie1': AIE1_PART, 'aie-ml': PART, 'aie-mlv2': MLV2_PART}
@@ -193,13 +207,131 @@ def test_dense_offers_splits_its_tiling_pads(tmp_path):
     (node,) = [n for n in ctx.ir.logical if n.op_type == 'dense']
     split = {'contract': 'inner', 'cas_num': 3, 'cas_length': 1}
     assert split in get_family_resolver_registry().get('dense').parallelism_candidates(node, ctx.device)
-    inst = resolve_instance(node, ctx.device, {}, split)
+    inst = resolve_instance(node, ctx.device, {}, {'parallelism': split})
     assert inst.config.io_views[node.outputs[0].name].tile[-1] * 3 > 40
+
+
+def test_latency_mode_ranks_latency_before_interval():
+    """Of a design that finishes the first inference sooner and one that takes the next one sooner, 'latency' ranks
+    the first best and 'performance' the second."""
+    soon = choose_parallelism._Design(0, 8, 0, 2000, 5000, (), (), ())
+    steady = choose_parallelism._Design(0, 8, 0, 1000, 9000, (), (), ())
+    search = object.__new__(choose_parallelism._Search)
+    for mode, best in (('latency', soon), ('performance', steady)):
+        search.mode = mode
+        assert min((soon, steady), key=search.rank) is best
 
 
 def test_an_unknown_mode_is_refused(tmp_path):
     with pytest.raises(ValueError, match="Optimize='fast'"):
         lower(_wide_model(), tmp_path, part=PART, aie_config={'Optimize': 'fast'})
+
+
+def _encoder_model(tokens=16, features=64, ffn=128):
+    """One pre-LN transformer block: LayerNorm, Q/K/V, Q.K^T, Softmax, .V, projection and residual Add, then
+    LayerNorm, a ReLU MLP and residual Add. Q, K and V alive at once multiply the search's states."""
+    rng = np.random.default_rng(0)
+    nodes: list = []
+    inits: list = [*qparams('x')]
+    dq(nodes, 'x_q', 'x', 'x')
+
+    def dense(src, name, k, n, relu=False):
+        dq(nodes, f'{name}_wq', f'{name}_w', f'{name}_w')
+        nodes.append(helper.make_node('MatMul', [src, f'{name}_w'], [f'{name}_mm'], name=name))
+        out = f'{name}_mm'
+        if relu:
+            nodes.append(helper.make_node('Relu', [out], [f'{name}_relu']))
+            out = f'{name}_relu'
+        qdq(nodes, out, f'{name}_out', f'{name}_o')
+        inits.extend([*qparams(f'{name}_w', frac=6), *qparams(f'{name}_o', unsigned=relu)])
+        inits.append(numpy_helper.from_array(rng.integers(-3, 4, (k, n), dtype=np.int8), f'{name}_wq'))
+        return f'{name}_out'
+
+    def layernorm(src, name):
+        inits.extend(
+            [
+                numpy_helper.from_array(np.ones(features, np.float32), f'{name}_g'),
+                numpy_helper.from_array(np.zeros(features, np.float32), f'{name}_b'),
+            ]
+        )
+        nodes.append(
+            helper.make_node(
+                'LayerNormalization', [src, f'{name}_g', f'{name}_b'], [f'{name}_ln'], name=name, epsilon=2.0**-8
+            )
+        )
+        qdq(nodes, f'{name}_ln', f'{name}_out', f'{name}_o')
+        inits.extend(qparams(f'{name}_o', frac=5))
+        return f'{name}_out'
+
+    def add(a, b, name):
+        nodes.append(helper.make_node('Add', [a, b], [f'{name}_sum'], name=name))
+        qdq(nodes, f'{name}_sum', f'{name}_out', f'{name}_o')
+        inits.extend(qparams(f'{name}_o'))
+        return f'{name}_out'
+
+    h = layernorm('x', 'ln1')
+    q, k, v = (dense(h, name, features, features) for name in 'qkv')
+    nodes.append(helper.make_node('Transpose', [k], ['k_t'], perm=[1, 0], name='k_t'))
+    nodes.append(helper.make_node('MatMul', [q, 'k_t'], ['scores_mm'], name='scores'))
+    qdq(nodes, 'scores_mm', 's', 's')
+    nodes.append(helper.make_node('Softmax', ['s'], ['sm'], name='softmax', axis=-1))
+    qdq(nodes, 'sm', 'p', 'p')
+    nodes.append(helper.make_node('MatMul', ['p', v], ['ctx_mm'], name='ctx'))
+    qdq(nodes, 'ctx_mm', 'c', 'c')
+    x = add('x', dense('c', 'proj', features, features), 'res1')
+    y = add(x, dense(dense(layernorm(x, 'ln2'), 'fc1', features, ffn, relu=True), 'fc2', ffn, features), 'res2')
+    inits.extend([*qparams('s', frac=3), *qparams('p', frac=8, unsigned=True), *qparams('c')])
+    return make_model(
+        'encoder',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [tokens, features])],
+        outputs=[(y, TensorProto.FLOAT, [tokens, features])],
+        initializers=inits,
+    )
+
+
+def test_row_chains_gather_through_ordered_merges(tmp_path):
+    """K and V in two row chains feed single-chain Q.K^T and .V: each a gather, which an ordered packet merge makes
+    direct where the part has one, as nothing else reads K or V -- and nothing else does (AIE1 has none). LayerNorm's
+    two chains feed a single-chain Q too, but also K and V: a merge's producer streams carry packet headers ADF would
+    hand those plain readers, so that gather takes a memory tile."""
+    split = {'parallelism': {'cas_num': 2, 'cas_length': 1, 'contract': 'outer'}}
+    whole = {'parallelism': {'cas_num': 1, 'cas_length': 1, 'contract': 'outer'}}
+    one = {'parallelism': {'cas_num': 1, 'cas_length': 1, 'contract': 'inner'}}
+    directives = {
+        'ln1': split, 'k': split, 'v': split, 'q': one, 'scores': whole, 'softmax': whole, 'ctx': whole,
+        'proj': one, 'ln2': one, 'fc1': one, 'fc2': one,
+    }  # fmt: skip
+    ctx = lower(_encoder_model(), tmp_path, directives)
+    plan = ctx.ir.physical.plan
+    assert [buffer['tensor'] for buffer in plan['buffers']] == ['ln1_ln']
+    assert sorted((m['tensor'], len(m['writers']), len(m['readers'])) for m in plan['merges']) == [
+        ('k_mm', 2, 1),
+        ('v_mm', 2, 1),
+    ]
+    (leg,) = [
+        leg
+        for entry in TransportCollector(ctx.ir.execution).collect()
+        for leg in entry.consumers
+        if entry.producer.node is not None
+        and (entry.producer.node.name, leg.consumer.node.name) == ('k_aie', 'scores_aie')
+    ]
+    assert direct_pairing(ctx.ir.execution, leg.logical_tensor, leg.producer, leg.consumer, merge=True) == (
+        None,
+        ((0, 0), (1, 0)),
+    )
+    assert direct_pairing(ctx.ir.execution, leg.logical_tensor, leg.producer, leg.consumer, merge=False)[0]
+
+
+def test_a_transformer_block_is_searched_in_both_modes(tmp_path):
+    """Q, K and V alive at once once overflowed the search, and a LayerNorm left to split itself cut its rows below
+    a microtile band; both modes now find a design, and 'performance' splits the row-wise layers by rows."""
+    ctx = lower(_encoder_model(), tmp_path / 'resource', aie_config={'Optimize': 'resource'})
+    assert ctx.ir.optimizer['tiles'] == _placed_tiles(ctx)
+    budget = 2 * ctx.ir.optimizer['tiles']
+    ctx = lower(_encoder_model(), tmp_path / 'performance', aie_config={'Optimize': 'performance', 'MaxTiles': budget})
+    assert ctx.ir.optimizer['tiles'] == _placed_tiles(ctx) <= budget
+    assert _splits(ctx)['softmax_aie'].cas_num > 1
 
 
 @pytest.mark.requires_vitis

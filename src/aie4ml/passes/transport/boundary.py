@@ -224,12 +224,12 @@ def row_band_writer_descs(read_descs: Dict[int, Dict[str, Any]], port_base: int,
     }
 
 
-def graph_input_port_descs(entry, ctx, port_base: int) -> Dict[int, Dict[str, Any]]:
+def graph_input_port_descs(entry, execution, port_base: int) -> Dict[int, Dict[str, Any]]:
     """Reader descriptors of a graph input's memtile buffer, keyed by graph port (port_base + the
     consumer's local port). The writer count may exceed the reader count only for a row-complete
     cut-in, whose writers are row bands built separately (row_band_writer_descs)."""
     consumer = entry.single_consumer()
-    inst = ctx.ir.execution.get(consumer.node.name)
+    inst = execution.get(consumer.node.name)
     binding = inst.ports.inputs[consumer.tensor]
     consumer_ports = consumer.selected_ports(binding.count)
     count = len(consumer_ports)
